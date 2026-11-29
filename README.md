@@ -1,5 +1,10 @@
 # trazos
 
+[![release](https://img.shields.io/github/v/release/jiru-labs/trazos?label=release&color=1f6feb)](https://github.com/jiru-labs/trazos/releases/latest)
+[![license](https://img.shields.io/github/license/jiru-labs/trazos?label=license&color=1f6feb)](LICENSE)
+[![Demo](https://img.shields.io/github/actions/workflow/status/jiru-labs/trazos/demo.yml?branch=main&label=Demo&logo=github)](https://github.com/jiru-labs/trazos/actions/workflows/demo.yml)
+[![live demo](https://img.shields.io/badge/live%20demo-jirulabs.com%2Ftrazos-2ea043)](https://jirulabs.com/trazos/)
+
 **A lifelong, private-by-design archive for someone's art.** Scan or photograph a
 child's drawings (or your own work) year after year, and trazos turns them into a
 quiet static website: a timeline by year and age, tags, favourites, and each piece

@@ -141,6 +141,28 @@ class IngestOrderTests(unittest.TestCase):
         order_second = int(read_meta(self.content / "pieces" / f"{by_name['2026 a_segunda.jpg']}.md")["order"])
         self.assertLess(order_first, order_second)
 
+    def test_compact_camera_date_filename_extracts_full_date_and_month(self):
+        # Exact filename pattern from Android/phone cameras (e.g. 20261206_17240576.jpeg).
+        # Previously NAME_RE matched only "2026", discarding month 12 and skipping EXIF.
+        make_photo(self.src / "20261206_17240576.jpeg", (210, 120, 180), dt.datetime(2026, 12, 6, 17, 24))
+        res = run_ingest(self.src, self.content, self.state)
+
+        self.assertEqual(len(res["added"]), 1)
+        meta = read_meta(self.content / "pieces" / f"{res['added'][0]}.md")
+        self.assertEqual(meta["year"], "2026")
+        self.assertEqual(meta.get("month"), "12")
+        self.assertEqual(meta.get("title"), '""')
+
+    def test_invalid_8digit_prefix_does_not_match_bare_year(self):
+        # An 8-digit prefix that is not a valid calendar date must not match "2026" as bare year;
+        # it should fall back to EXIF or mtime (here mtime is 2025-07-04).
+        make_photo(self.src / "20269999_notadate.jpg", (90, 90, 90), dt.datetime(2025, 7, 4, 12, 0))
+        res = run_ingest(self.src, self.content, self.state)
+
+        meta = read_meta(self.content / "pieces" / f"{res['added'][0]}.md")
+        self.assertEqual(meta["year"], "2025")
+        self.assertNotIn("month", meta)
+
 
 if __name__ == "__main__":
     unittest.main()

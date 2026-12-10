@@ -201,8 +201,8 @@ its history even after you delete it. To keep the artwork out of every public hi
   concurrency: { group: pages, cancel-in-progress: true }
   jobs:
     site:
-      uses: jiru-labs/trazos/.github/workflows/site.yml@v0.20.0
-      with: { content: owner/site-contenido, trazos_ref: v0.20.0 }
+      uses: jiru-labs/trazos/.github/workflows/site.yml@v0.20.1
+      with: { content: owner/site-contenido, trazos_ref: v0.20.1 }
       secrets: { content_key: "${{ secrets.CONTENT_KEY }}" }
   ```
 

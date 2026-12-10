@@ -65,7 +65,13 @@ IMAGE_EXT = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp"}
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp"}
 VIDEO_SIDE = 1280      # long side of the web video, px
 VIDEO_WARN_MB = 50     # GitHub refuses files over 100 MB; warn well before
-NAME_RE = re.compile(r"^(?P<date>\d{4}(?:-\d{2}(?:-\d{2})?)?)?\s*(?P<rest>.*?)$")
+# Match YYYY-MM-DD, YYYY-MM, compact camera YYYYMMDD, or bare YYYY only at a non-digit boundary
+# so phone filenames like "20261206_17240576.jpeg" are never split into bare "2026" + "1206…".
+NAME_RE = re.compile(
+    r"^(?:(?P<y>\d{4})-(?P<m>\d{2})(?:-(?P<d>\d{2}))?"
+    r"|(?P<cy>\d{4})(?P<cm>\d{2})(?P<cd>\d{2})"
+    r"|(?P<oy>\d{4}))(?![0-9])\s*(?P<rest>.*)$"
+)
 FIELD_RE = re.compile(r"^\s*(técnica|tecnica|technique|etiquetas|tags|favorito|favourite|año|year|mes|month)\s*:\s*(.*)$", re.I)
 FIELD_MAP = {"técnica": "technique", "tecnica": "technique", "technique": "technique",
              "etiquetas": "tags", "tags": "tags", "favorito": "favourite", "favourite": "favourite",
@@ -227,9 +233,33 @@ def photo_date(path):
 
 
 def parse_name(path):
-    m = NAME_RE.match(path.stem)
-    date, rest = m.group("date"), m.group("rest")
-    title = rest.split(" - ", 1)[1].strip() if " - " in rest else ""
+    stem = path.stem
+    m = NAME_RE.match(stem)
+    date, rest = None, stem
+    if m:
+        try:
+            if m.group("y"):
+                y, mo, d = int(m.group("y")), int(m.group("m")), m.group("d")
+                if d:
+                    date = dt.date(y, mo, int(d)).isoformat()
+                elif 1 <= mo <= 12:
+                    date = f"{y:04d}-{mo:02d}"
+            elif m.group("cy"):
+                date = dt.date(int(m.group("cy")), int(m.group("cm")), int(m.group("cd"))).isoformat()
+            elif m.group("oy"):
+                y = int(m.group("oy"))
+                if 1900 <= y <= 2200:
+                    date = f"{y:04d}"
+        except ValueError:
+            date = None
+        if date:
+            rest = m.group("rest")
+    if " - " in rest:
+        title = rest.split(" - ", 1)[1].strip()
+    elif rest.startswith("- "):
+        title = rest[2:].strip()
+    else:
+        title = ""
     if re.fullmatch(r"[\d_.:-]*", title):  # "1430", "142817": a camera time, not a title
         title = ""
     return date, (title[:1].upper() + title[1:]) if title else ""

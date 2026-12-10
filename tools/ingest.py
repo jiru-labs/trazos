@@ -362,15 +362,30 @@ def main():
         date = fields.get("year") or name_date or exif or dt.date.fromtimestamp(st.st_mtime).isoformat()
         # Only a date the name or the photo gave can carry a month; the file's mtime cannot.
         trusted = not fields.get("year") and bool(name_date or exif)
-        entries.append((h, p, sig, date, title, fields, story, trusted))
+        entries.append((h, p, sig, date, title, fields, story, trusted, st.st_mtime))
 
     sessions = {d for d in {e[3] for e in entries}
                 if len(d) == 10 and sum(e[3] == d and e[7] for e in entries) >= SESSION_MIN}
 
-    # Stable ordering inside a year: by date, then name. Only the ordinal is published.
-    entries.sort(key=lambda e: (e[3], e[1].name))
+    def sort_key(e):
+        _, p, _, date, _, fields, _, _, mtime = e
+        year = int(date[:4])
+        # A bare year ("2026") sorts before "2026-01-01", putting a newly dropped year-only
+        # file at order: 1 (bottom of the year) and shifting every existing sidecar in that
+        # year. Use an explicit month from .txt when given, else the file's mtime.
+        m = month_of(fields["month"]) if fields.get("month") else None
+        if m:
+            key = date if len(date) >= 7 and date[5:7] == f"{m:02d}" else f"{year}-{m:02d}"
+        elif len(date) >= 7:
+            key = date
+        else:
+            key = dt.datetime.fromtimestamp(mtime).isoformat(timespec="seconds")
+        return (year, key, p.name)
+
+    # Stable ordering inside a year: by date (or mtime for year-only files), then name. Only the ordinal is published.
+    entries.sort(key=sort_key)
     per_year = {}
-    for h, p, sig, date, title, fields, story, trusted in entries:
+    for h, p, sig, date, title, fields, story, trusted, _ in entries:
         year = int(date[:4])
         per_year[year] = per_year.get(year, 0) + 1
         prev = state.get(h)

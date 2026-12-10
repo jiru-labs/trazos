@@ -211,13 +211,15 @@ def sidecar(path):
 
 
 def check_frame(name, f):
-    """`frame` in an edit: how the admin framed the image (quarter turns, zoom, centre). Only the admin
-    reads it back; the published JPEGs are already the framed result."""
-    ok = (isinstance(f, dict) and set(f) <= {"rotate", "zoom", "x", "y"} and f.get("rotate", 0) in (0, 90, 180, 270)
+    """`frame` in an edit: how the admin framed the image (quarter turns, zoom, centre, optional w/h crop).
+    Only the admin reads it back; the published JPEGs are already the framed result."""
+    ok = (isinstance(f, dict) and set(f) <= {"rotate", "zoom", "x", "y", "w", "h"}
+          and f.get("rotate", 0) in (0, 90, 180, 270)
           and all(isinstance(f.get(k, 0.5), (int, float)) for k in ("zoom", "x", "y"))
-          and 1 <= f.get("zoom", 1) <= 8 and all(0 <= f.get(k, 0.5) <= 1 for k in ("x", "y")))
+          and 1 <= f.get("zoom", 1) <= 8 and all(0 <= f.get(k, 0.5) <= 1 for k in ("x", "y"))
+          and all(isinstance(f[k], (int, float)) and 0.1 <= f[k] <= 1 for k in ("w", "h") if k in f))
     if not ok:
-        fail(f"{name}: frame must be {{rotate: 0|90|180|270, zoom: 1-8, x: 0-1, y: 0-1}}")
+        fail(f"{name}: frame must be {{rotate: 0|90|180|270, zoom: 1-8, x: 0-1, y: 0-1, w?: 0.1-1, h?: 0.1-1}}")
 
 
 def parse(path, pieces_dir):

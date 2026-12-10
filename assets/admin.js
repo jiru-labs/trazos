@@ -28,7 +28,7 @@ const S = {
     age: "Edad (5, o 4-5)", original: "del archivo", reset: "Vacía un campo y vuelve el del archivo.",
     site_title: "Título de la web", artist: "Nombre de la artista",
     rights: "Aviso de derechos (vacío = el de serie)", protect: "Proteger (fuera de buscadores e IA)",
-    img_edit: "Encuadre", img_help: "Arrastra la imagen para moverla. Lo que queda fuera no se publica: ni en la web ni en la miniatura.",
+    img_edit: "Encuadre", img_help: "Arrastra los bordes, las esquinas o el recuadro para reencuadrar la imagen. Lo que queda fuera no se publica: ni en la web ni en la miniatura.",
     zoom: "Zoom", turn_left: "↺ Girar", turn_right: "Girar ↻", img_center: "Centrar", img_save: "Guardar encuadre",
     img_restore: "Volver a la original", img_saved: "Encuadre guardado. La web se actualiza en 1–2 minutos.",
     back: "← Obras", edited: "editada", untitled: "Sin título", loading: "Cargando…",
@@ -56,7 +56,7 @@ const S = {
     age: "Age (5, or 4-5)", original: "from the file", reset: "Clear a field to bring back the one from the file.",
     site_title: "Site title", artist: "Artist's name",
     rights: "Rights notice (empty = the default)", protect: "Protect (no search engines, no AI)",
-    img_edit: "Framing", img_help: "Drag the image to move it. What falls outside is not published: not on the site, not in the thumbnail.",
+    img_edit: "Framing", img_help: "Drag the edges, corners or the box to reframe the image. What falls outside is not published: not on the site, not in the thumbnail.",
     zoom: "Zoom", turn_left: "↺ Turn", turn_right: "Turn ↻", img_center: "Centre", img_save: "Save framing",
     img_restore: "Back to the original", img_saved: "Framing saved. The site updates in 1–2 minutes.",
     back: "← Pieces", edited: "edited", untitled: "Untitled", loading: "Loading…",
@@ -391,26 +391,111 @@ async function pieceView(id) {
 // -thumb.jpg. To frame again (zoom back out) the untouched original stays in the private content
 // repo as <id>-master.jpg / -master-thumb.jpg, which build.py refuses to publish and ingest leaves
 // alone. Every save renders from that original, so edits never pile up JPEG losses.
+const MIN_SIDE = 0.125;
 const FRAME0 = { rotate: 0, zoom: 1, x: 0.5, y: 0.5 };
-const isFrame0 = (f) => f.rotate === 0 && f.zoom === 1 && f.x === 0.5 && f.y === 0.5;
+const isFrame0 = (f) => f.rotate === 0 && Math.abs(f.w - 1) < 1e-4 && Math.abs(f.h - 1) < 1e-4;
+const round4 = (n) => Math.round(n * 10000) / 10000;
 function clampFrame(f) {
-  const half = 0.5 / f.zoom, c = (v) => Math.min(1 - half, Math.max(half, v));
-  return { rotate: ((f.rotate % 360) + 360) % 360, zoom: f.zoom, x: c(f.x), y: c(f.y) };
+  const z0 = Math.min(8, Math.max(1, Number(f.zoom) || 1));
+  const w = Math.min(1, Math.max(MIN_SIDE, Number(f.w != null ? f.w : 1 / z0)));
+  const h = Math.min(1, Math.max(MIN_SIDE, Number(f.h != null ? f.h : 1 / z0)));
+  const x = Math.min(1 - w / 2, Math.max(w / 2, Number(f.x != null ? f.x : 0.5)));
+  const y = Math.min(1 - h / 2, Math.max(h / 2, Number(f.y != null ? f.y : 0.5)));
+  const zoom = Math.min(8, Math.max(1, +(1 / Math.max(w, h)).toFixed(3)));
+  return { rotate: (((Number(f.rotate) || 0) % 360) + 360) % 360, zoom, x, y, w, h };
 }
-// The framed picture, long side at most `long` px: the visible part of the turned image, nothing else.
+function serializeFrame(f) {
+  const g = clampFrame(f);
+  const out = { rotate: g.rotate, zoom: round4(g.zoom), x: round4(g.x), y: round4(g.y) };
+  if (Math.abs(g.w - g.h) >= 1e-3) { out.w = round4(g.w); out.h = round4(g.h); }
+  return out;
+}
+function frameBounds(f) {
+  return { l: f.x - f.w / 2, t: f.y - f.h / 2, r: f.x + f.w / 2, b: f.y + f.h / 2 };
+}
+function fromBounds(rotate, l, t, r, b) {
+  l = Math.max(0, Math.min(1 - MIN_SIDE, l));
+  t = Math.max(0, Math.min(1 - MIN_SIDE, t));
+  r = Math.min(1, Math.max(l + MIN_SIDE, r));
+  b = Math.min(1, Math.max(t + MIN_SIDE, b));
+  const w = r - l, h = b - t;
+  return clampFrame({ rotate, x: l + w / 2, y: t + h / 2, w, h });
+}
+// The framed picture, long side at most `long` px: the cropped part of the turned image, nothing else.
 function renderFrame(img, f, long) {
-  const turned = f.rotate % 180 !== 0, iw = img.naturalWidth, ih = img.naturalHeight;
-  const w = turned ? ih : iw, hh = turned ? iw : ih, k = Math.min(1, long / Math.max(w, hh));
+  const g = clampFrame(f);
+  const turned = g.rotate % 180 !== 0, iw = img.naturalWidth, ih = img.naturalHeight;
+  const rw = turned ? ih : iw, rh = turned ? iw : ih;
+  const sw = g.w * rw, sh = g.h * rh, k = Math.min(1, long / Math.max(sw, sh));
   const cv = document.createElement("canvas");
-  cv.width = Math.round(w * k); cv.height = Math.round(hh * k);
+  cv.width = Math.max(1, Math.round(sw * k)); cv.height = Math.max(1, Math.round(sh * k));
   const ctx = cv.getContext("2d");
   ctx.imageSmoothingQuality = "high";
   ctx.translate(cv.width / 2, cv.height / 2);
-  ctx.scale(k * f.zoom, k * f.zoom);
-  ctx.translate(w / 2 - f.x * w, hh / 2 - f.y * hh);
-  ctx.rotate((f.rotate * Math.PI) / 180);
+  ctx.scale(k, k);
+  ctx.translate(rw / 2 - g.x * rw, rh / 2 - g.y * rh);
+  ctx.rotate((g.rotate * Math.PI) / 180);
   ctx.drawImage(img, -iw / 2, -ih / 2);
   return cv;
+}
+// Editor canvas: full turned image with the interactive crop box and handles drawn on top.
+function drawPreview(cv, img, f, dragging) {
+  const turned = f.rotate % 180 !== 0, iw = img.naturalWidth, ih = img.naturalHeight;
+  const rw = turned ? ih : iw, rh = turned ? iw : ih, k = Math.min(1, 900 / Math.max(rw, rh));
+  const cw = Math.max(1, Math.round(rw * k)), ch = Math.max(1, Math.round(rh * k));
+  if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+  const ctx = cv.getContext("2d");
+  ctx.imageSmoothingQuality = "high";
+  ctx.save();
+  ctx.translate(cw / 2, ch / 2);
+  ctx.scale(k, k);
+  ctx.rotate((f.rotate * Math.PI) / 180);
+  ctx.drawImage(img, -iw / 2, -ih / 2);
+  ctx.restore();
+  const b = frameBounds(f);
+  const x1 = Math.round(b.l * cw), y1 = Math.round(b.t * ch);
+  const x2 = Math.round(b.r * cw), y2 = Math.round(b.b * ch);
+  const bw = x2 - x1, bh = y2 - y1;
+  ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
+  if (y1 > 0) ctx.fillRect(0, 0, cw, y1);
+  if (y2 < ch) ctx.fillRect(0, y2, cw, ch - y2);
+  if (x1 > 0) ctx.fillRect(0, y1, x1, bh);
+  if (x2 < cw) ctx.fillRect(x2, y1, cw - x2, bh);
+  if (dragging) {
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.4)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const t of [1 / 3, 2 / 3]) {
+      const gx = Math.round(x1 + bw * t) + 0.5, gy = Math.round(y1 + bh * t) + 0.5;
+      ctx.moveTo(gx, y1); ctx.lineTo(gx, y2);
+      ctx.moveTo(x1, gy); ctx.lineTo(x2, gy);
+    }
+    ctx.stroke();
+  }
+  const ix = x1 + 1.5, iy = y1 + 1.5, ibw = Math.max(1, bw - 3), ibh = Math.max(1, bh - 3);
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.55)"; ctx.lineWidth = 4; ctx.strokeRect(ix, iy, ibw, ibh);
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.strokeRect(ix, iy, ibw, ibh);
+  // Corner L-brackets and midpoint edge bars so drag handles are immediately obvious.
+  const arm = Math.min(22, Math.max(10, Math.min(bw, bh) * 0.22));
+  const drawHandle = (pts) => {
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.6)"; ctx.lineWidth = 7; ctx.stroke();
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 3.5; ctx.stroke();
+  };
+  const m = 3;
+  drawHandle([[x1 + m, y1 + m + arm], [x1 + m, y1 + m], [x1 + m + arm, y1 + m]]);
+  drawHandle([[x2 - m - arm, y1 + m], [x2 - m, y1 + m], [x2 - m, y1 + m + arm]]);
+  drawHandle([[x1 + m, y2 - m - arm], [x1 + m, y2 - m], [x1 + m + arm, y2 - m]]);
+  drawHandle([[x2 - m - arm, y2 - m], [x2 - m, y2 - m], [x2 - m, y2 - m - arm]]);
+  const bar = Math.min(18, Math.max(8, Math.min(bw, bh) * 0.16));
+  const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+  drawHandle([[mx - bar, y1 + m], [mx + bar, y1 + m]]);
+  drawHandle([[mx - bar, y2 - m], [mx + bar, y2 - m]]);
+  drawHandle([[x1 + m, my - bar], [x1 + m, my + bar]]);
+  drawHandle([[x2 - m, my - bar], [x2 - m, my + bar]]);
 }
 const toJpeg = (cv, q) => new Promise((ok, no) => cv.toBlob((b) => (b ? ok(b) : no(new Error("JPEG"))), "image/jpeg", q));
 async function rawFile(path) {
@@ -443,26 +528,97 @@ async function commitFiles(changes, message) {
   }
 }
 function frameEditor(p, edits) {
-  const id = p.id, out = h("div"), cv = h("canvas", { class: "frame-view" });
-  let img = null, hasMaster = false, f = clampFrame({ ...FRAME0, ...(edits.frame || {}) });
-  const zoom = h("input", { type: "range", min: "1", max: "4", step: "0.05", value: String(f.zoom), "aria-label": T.zoom });
-  const draw = () => {
-    if (!img) return;
-    const r = renderFrame(img, f, 900);
-    cv.width = r.width; cv.height = r.height;
-    cv.getContext("2d").drawImage(r, 0, 0);
+  const id = p.id, out = h("div"), cv = h("canvas", { class: "frame-view", tabindex: "0", "aria-label": T.img_edit });
+  let img = null, hasMaster = false, f = clampFrame(edits.frame || FRAME0), drag = null;
+  const zoom = h("input", { type: "range", min: "1", max: "4", step: "0.05", value: String(Math.min(4, f.zoom)), "aria-label": T.zoom });
+  const draw = () => { if (img) drawPreview(cv, img, f, !!drag); };
+  const set = (g) => { f = clampFrame(g); zoom.value = String(Math.min(4, f.zoom)); draw(); };
+  const setZoom = (z) => {
+    z = Math.min(4, Math.max(1, z));
+    if (z <= 1) return set({ ...f, w: 1, h: 1, x: 0.5, y: 0.5, zoom: 1 });
+    const factor = (1 / z) / Math.max(f.w, f.h);
+    set({ ...f, w: f.w * factor, h: f.h * factor, zoom: z });
   };
-  const set = (g) => { f = clampFrame(g); zoom.value = String(f.zoom); draw(); };
-  zoom.addEventListener("input", () => set({ ...f, zoom: +zoom.value }));
-  let drag = null;  // pan: moving the picture right shows more of its left
-  cv.addEventListener("pointerdown", (ev) => { drag = { x: ev.clientX, y: ev.clientY, f }; cv.setPointerCapture(ev.pointerId); });
-  cv.addEventListener("pointermove", (ev) => {
-    if (!drag) return;
+  zoom.addEventListener("input", () => setZoom(+zoom.value));
+  const CURSORS = { nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize",
+    n: "ns-resize", s: "ns-resize", w: "ew-resize", e: "ew-resize", move: "move", draw: "crosshair" };
+  const hitTest = (ev) => {
     const box = cv.getBoundingClientRect();
-    set({ ...drag.f, x: drag.f.x - (ev.clientX - drag.x) / (box.width * f.zoom), y: drag.f.y - (ev.clientY - drag.y) / (box.height * f.zoom) });
+    if (!box.width || !box.height) return { mode: "move", nx: 0.5, ny: 0.5, box };
+    const nx = Math.min(1, Math.max(0, (ev.clientX - box.left) / box.width));
+    const ny = Math.min(1, Math.max(0, (ev.clientY - box.top) / box.height));
+    const tx = 20 / box.width, ty = 20 / box.height, b = frameBounds(f);
+    const nearL = Math.abs(nx - b.l) <= tx, nearR = Math.abs(nx - b.r) <= tx;
+    const nearT = Math.abs(ny - b.t) <= ty, nearB = Math.abs(ny - b.b) <= ty;
+    const inX = nx >= b.l - tx && nx <= b.r + tx, inY = ny >= b.t - ty && ny <= b.b + ty;
+    let mode;
+    if (nearL && nearT) mode = "nw";
+    else if (nearR && nearT) mode = "ne";
+    else if (nearL && nearB) mode = "sw";
+    else if (nearR && nearB) mode = "se";
+    else if (nearT && inX) mode = "n";
+    else if (nearB && inX) mode = "s";
+    else if (nearL && inY) mode = "w";
+    else if (nearR && inY) mode = "e";
+    else if (nx > b.l && nx < b.r && ny > b.t && ny < b.b && (f.w < 0.999 || f.h < 0.999)) mode = "move";
+    else mode = "draw";
+    return { mode, nx, ny, box };
+  };
+  cv.addEventListener("pointerdown", (ev) => {
+    if (!img) return;
+    const hit = hitTest(ev);
+    drag = { mode: hit.mode, sx: hit.nx, sy: hit.ny, cx: ev.clientX, cy: ev.clientY, f: { ...f }, b: frameBounds(f) };
+    cv.style.cursor = hit.mode === "move" ? "grabbing" : CURSORS[hit.mode];
+    cv.setPointerCapture(ev.pointerId);
+    draw();
   });
-  for (const e of ["pointerup", "pointercancel"]) cv.addEventListener(e, () => { drag = null; });
-  const turn = (d) => set({ ...f, rotate: f.rotate + d, x: 0.5, y: 0.5 });
+  cv.addEventListener("pointermove", (ev) => {
+    if (!img) return;
+    if (!drag) { cv.style.cursor = CURSORS[hitTest(ev).mode]; return; }
+    const box = cv.getBoundingClientRect();
+    const nx = Math.min(1, Math.max(0, (ev.clientX - box.left) / box.width));
+    const ny = Math.min(1, Math.max(0, (ev.clientY - box.top) / box.height));
+    const dx = nx - drag.sx, dy = ny - drag.sy;
+    if (drag.mode === "move") {
+      set({ ...drag.f, x: drag.f.x + dx, y: drag.f.y + dy });
+    } else if (drag.mode === "draw") {
+      if (Math.hypot(ev.clientX - drag.cx, ev.clientY - drag.cy) < 8) return;
+      const l = Math.min(drag.sx, nx), r = Math.max(drag.sx, nx);
+      const t = Math.min(drag.sy, ny), b = Math.max(drag.sy, ny);
+      if (r - l >= MIN_SIDE || b - t >= MIN_SIDE) set(fromBounds(drag.f.rotate, l, t, Math.max(r, l + MIN_SIDE), Math.max(b, t + MIN_SIDE)));
+    } else {
+      let { l, t, r, b } = drag.b;
+      if (drag.mode.includes("w")) l = Math.min(r - MIN_SIDE, Math.max(0, nx));
+      if (drag.mode.includes("e")) r = Math.max(l + MIN_SIDE, Math.min(1, nx));
+      if (drag.mode.includes("n")) t = Math.min(b - MIN_SIDE, Math.max(0, ny));
+      if (drag.mode.includes("s")) b = Math.max(t + MIN_SIDE, Math.min(1, ny));
+      set(fromBounds(drag.f.rotate, l, t, r, b));
+    }
+  });
+  for (const e of ["pointerup", "pointercancel"]) cv.addEventListener(e, (ev) => {
+    if (!drag) return;
+    drag = null;
+    cv.style.cursor = CURSORS[hitTest(ev).mode];
+    draw();
+  });
+  cv.addEventListener("wheel", (ev) => {
+    if (!ev.ctrlKey) return;
+    ev.preventDefault();
+    setZoom(f.zoom + (ev.deltaY < 0 ? 0.15 : -0.15));
+  }, { passive: false });
+  cv.addEventListener("keydown", (ev) => {
+    const step = ev.shiftKey ? 0.1 : 0.02;
+    if (ev.key === "ArrowLeft") { ev.preventDefault(); set({ ...f, x: f.x - step }); }
+    else if (ev.key === "ArrowRight") { ev.preventDefault(); set({ ...f, x: f.x + step }); }
+    else if (ev.key === "ArrowUp") { ev.preventDefault(); set({ ...f, y: f.y - step }); }
+    else if (ev.key === "ArrowDown") { ev.preventDefault(); set({ ...f, y: f.y + step }); }
+    else if (ev.key === "+" || ev.key === "=") { ev.preventDefault(); setZoom(f.zoom + 0.15); }
+    else if (ev.key === "-") { ev.preventDefault(); setZoom(f.zoom - 0.15); }
+  });
+  const turn = (d) => {
+    const cw = d > 0;
+    set({ ...f, rotate: f.rotate + d, x: cw ? 1 - f.y : f.y, y: cw ? f.x : 1 - f.x, w: f.h, h: f.w });
+  };
   const btn = (label, onclick, cls) => h("button", { type: "button", onclick, ...(cls ? { class: cls } : {}) }, label);
   const originalFiles = async () => {
     const [m, mt] = await Promise.all([blobSha(`pieces/${id}-master.jpg`), blobSha(`pieces/${id}-master-thumb.jpg`)]);
@@ -498,7 +654,7 @@ function frameEditor(p, edits) {
       }
       const changes = await files();
       const file = await getFile(`edits/${id}.json`), ed = file ? JSON.parse(file.text) : {};
-      if (frame && !isFrame0(frame)) ed.frame = frame; else delete ed.frame;
+      if (frame && !isFrame0(frame)) ed.frame = serializeFrame(frame); else delete ed.frame;
       changes.push(Object.keys(ed).length ? { path: `edits/${id}.json`, bytes: enc.encode(JSON.stringify(ed, null, 1) + "\n") }
         : file ? { path: `edits/${id}.json`, remove: true } : null);
       await commitFiles(changes.filter(Boolean), `Admin: ${id} (${frame ? "framing" : "original image"})`);

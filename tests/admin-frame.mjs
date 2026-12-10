@@ -59,64 +59,106 @@ await p.route('https://api.github.com/**', async (r) => {
 const commitsN = () => log.filter((l) => l === 'PATCH /git/refs/heads/main').length;
 const saved = async (before) => { for (let i = 0; i < 100 && commitsN() === before; i++) await p.waitForTimeout(100); await p.waitForSelector('text=Framing saved'); };
 const shaOf = (fp) => files.get(fp);
-const save = (fp) => { const s = shaOf(fp); if (!s) return null; mkdirSync(outDir, { recursive: true }); const f = `${outDir}/${n}-${fp.replace(/\//g, '_')}`; writeFileSync(f, blobs.get(s)); return f; };
+const save = (fp, label) => { const s = shaOf(fp); if (!s) return null; mkdirSync(outDir, { recursive: true }); const f = `${outDir}/${label || n}-${fp.replace(/\//g, '_')}`; writeFileSync(f, blobs.get(s)); return f; };
 const orig = { jpg: shaOf(`pieces/${ID}.jpg`), thumb: shaOf(`pieces/${ID}-thumb.jpg`) };
 
 await p.goto(`http://127.0.0.1:8766/admin/#/piece/${ID}`);
 await p.waitForFunction(() => (document.querySelector('canvas.frame-view')?.width || 300) !== 300);
 ok(await p.$eval('canvas.frame-view', (c) => c.width === 900 && c.height === 675), 'editor shows the image (900x675 preview of 1600x1200)');
 ok(await p.locator('text=Back to the original').count() === 0, 'no restore button before any framing');
+
 // zoom 2 + turn right; centred: the red corner must be outside
 await p.click('text=Turn ↻');
 await p.$eval('input[type=range]', (z) => { z.value = '2'; z.dispatchEvent(new Event('input')); });
-const commitsBefore = log.filter((l) => l === 'PATCH /git/refs/heads/main').length;
+const commitsBefore = commitsN();
 await p.screenshot({ path: `${outDir}/editor.png` });
 await p.click('text=Save framing');
-await p.waitForSelector('text=Framing saved');
-ok(log.filter((l) => l === 'PATCH /git/refs/heads/main').length === commitsBefore + 1, 'one commit for the whole framing');
+await saved(commitsBefore);
+ok(commitsN() === commitsBefore + 1, 'one commit for the whole framing');
 ok(shaOf(`pieces/${ID}-master.jpg`) === orig.jpg && shaOf(`pieces/${ID}-master-thumb.jpg`) === orig.thumb, 'original kept as master, same blobs');
 ok(shaOf(`pieces/${ID}.jpg`) !== orig.jpg, 'published image replaced');
 const ed = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
 ok(ed.frame && ed.frame.rotate === 90 && ed.frame.zoom === 2, `frame saved in the edit ${JSON.stringify(ed.frame)}`);
 ok(commits.get(head).committer?.email === 't@example.invalid', 'commit uses admin_committer');
-console.log('FILES', save(`pieces/${ID}.jpg`), save(`pieces/${ID}-thumb.jpg`));
-writeFileSync(`${outDir}/edit1.json`, blobs.get(shaOf(`edits/${ID}.json`)));
+console.log('FILES', save(`pieces/${ID}.jpg`, 'zoom2'), save(`pieces/${ID}-thumb.jpg`, 'zoom2'));
+
 // reopen: loads the master, restore offered, slider at 2
 await p.reload();
 await p.waitForFunction(() => (document.querySelector('canvas.frame-view')?.width || 300) !== 300);
 ok(await p.locator('text=Back to the original').count() === 1, 'restore offered after framing');
 ok(await p.$eval('input[type=range]', (z) => z.value) === '2', 'editor reopens at the saved zoom');
 ok(await p.$eval('canvas.frame-view', (c) => c.width === 675 && c.height === 900), 'reopened preview is turned (675x900)');
+
 // text form save keeps the frame
 await p.fill('input[name=title]', 'Framed');
 await p.$eval('form', (f) => f.requestSubmit());
 await p.waitForSelector('text=Saved.');
 const ed2 = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
 ok(ed2.title === 'Framed' && ed2.frame?.zoom === 2, 'saving the text form keeps the frame');
-writeFileSync(`${outDir}/edit2.json`, blobs.get(shaOf(`edits/${ID}.json`)));
+
 // zoom back out from the master: whole picture again but turned
 await p.$eval('input[type=range]', (z) => { z.value = '1'; z.dispatchEvent(new Event('input')); });
 { const c = commitsN(); await p.click('text=Save framing'); await saved(c); }
-console.log('FILES2', save(`pieces/${ID}.jpg`));
 ok(shaOf(`pieces/${ID}-master.jpg`) === orig.jpg, 'reframing renders from the same master');
+
 // restore
 { const c = commitsN(); await p.click('text=Back to the original'); await saved(c); }
 ok(shaOf(`pieces/${ID}.jpg`) === orig.jpg && shaOf(`pieces/${ID}-thumb.jpg`) === orig.thumb, 'restore puts back the exact original bytes');
 ok(!shaOf(`pieces/${ID}-master.jpg`) && !shaOf(`pieces/${ID}-master-thumb.jpg`), 'restore removes the master files');
 const ed3 = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
 ok(!ed3.frame && ed3.title === 'Framed', 'restore drops the frame, keeps the title');
+
 // Centre + save with no master: nothing committed
-const c0 = log.filter((l) => l === 'PATCH /git/refs/heads/main').length;
-await p.click('text=Save framing'); await p.waitForTimeout(800);
-ok(log.filter((l) => l === 'PATCH /git/refs/heads/main').length === c0, 'saving an untouched frame commits nothing');
-// drag: zoom 2, turned right (red now top-right); dragging left+down shows the top-right corner
+const c0 = commitsN();
+await p.click('text=Save framing'); await p.waitForTimeout(600);
+ok(commitsN() === c0, 'saving an untouched frame commits nothing');
+
+// drag move on crop frame: zoom 2, turned right (red now top-right); dragging the crop frame right+up moves it to top-right
 await p.click('text=Turn ↻');
 await p.$eval('input[type=range]', (z) => { z.value = '2'; z.dispatchEvent(new Event('input')); });
 { const bx = await p.locator('canvas.frame-view').boundingBox(), cx = bx.x + bx.width / 2, cy = bx.y + bx.height / 2;
-  await p.mouse.move(cx, cy); await p.mouse.down(); await p.mouse.move(cx - 600, cy + 600, { steps: 8 }); await p.mouse.up(); }
+  await p.mouse.move(cx, cy); await p.mouse.down(); await p.mouse.move(cx + 600, cy - 600, { steps: 8 }); await p.mouse.up(); }
 { const c = commitsN(); await p.click('text=Save framing'); await saved(c); }
 const ed4 = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
-ok(ed4.frame.x === 0.75 && ed4.frame.y === 0.25, `drag pans to the clamped corner ${JSON.stringify(ed4.frame)}`);
-console.log('FILES3', save(`pieces/${ID}.jpg`));
+ok(ed4.frame.x === 0.75 && ed4.frame.y === 0.25, `dragging crop frame moves to top-right corner ${JSON.stringify(ed4.frame)}`);
+console.log('FILES_CORNER', save(`pieces/${ID}.jpg`, 'corner'));
+
+// free-crop by dragging an edge from zoom=1: drag right edge inward to trim width only
+await p.click('text=Centre');
+{ const bx = await p.locator('canvas.frame-view').boundingBox();
+  const rx = bx.x + bx.width - 2, ry = bx.y + bx.height / 2;
+  await p.mouse.move(rx, ry); await p.mouse.down(); await p.mouse.move(bx.x + bx.width * 0.6, ry, { steps: 8 }); await p.mouse.up(); }
+await p.screenshot({ path: `${outDir}/editor-freecrop.png` });
+{ const c = commitsN(); await p.click('text=Save framing'); await saved(c); }
+const ed5 = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
+ok(ed5.frame && ed5.frame.w < 0.7 && ed5.frame.h > 0.95, `edge drag crops width independently ${JSON.stringify(ed5.frame)}`);
+console.log('FILES_FREE', save(`pieces/${ID}.jpg`, 'freecrop'));
+
+// reopen preserves the free crop (w, h)
+await p.reload();
+await p.waitForFunction(() => (document.querySelector('canvas.frame-view')?.width || 300) !== 300);
+// drag inside the free crop box to move it right without changing its size
+{ const bx = await p.locator('canvas.frame-view').boundingBox();
+  const sx = bx.x + bx.width * 0.3, sy = bx.y + bx.height / 2;
+  await p.mouse.move(sx, sy); await p.mouse.down(); await p.mouse.move(sx + bx.width * 0.35, sy, { steps: 8 }); await p.mouse.up(); }
+{ const c = commitsN(); await p.click('text=Save framing'); await saved(c); }
+const ed6 = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
+ok(ed6.frame && Math.abs(ed6.frame.w - ed5.frame.w) < 0.02 && ed6.frame.x > ed5.frame.x + 0.2,
+  `dragging inside free-crop box moves it without resizing ${JSON.stringify(ed6.frame)}`);
+
+// drag from inside at zoom=1 draws a new crop box directly
+await p.click('text=Centre');
+{ const bx = await p.locator('canvas.frame-view').boundingBox();
+  await p.mouse.move(bx.x + bx.width * 0.25, bx.y + bx.height * 0.25);
+  await p.mouse.down();
+  await p.mouse.move(bx.x + bx.width * 0.75, bx.y + bx.height * 0.75, { steps: 8 });
+  await p.mouse.up(); }
+{ const c = commitsN(); await p.click('text=Save framing'); await saved(c); }
+const ed7 = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
+ok(ed7.frame && Math.abs(ed7.frame.x - 0.5) < 0.05 && Math.abs(ed7.frame.y - 0.5) < 0.05
+  && Math.abs((ed7.frame.w ?? 1 / ed7.frame.zoom) - 0.5) < 0.06,
+  `dragging inside at zoom=1 draws a new crop box ${JSON.stringify(ed7.frame)}`);
+
 console.log(failures ? `${failures} FAIL` : 'ALL PASS');
 await b.close();
+process.exit(failures ? 1 : 0);

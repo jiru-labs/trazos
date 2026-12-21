@@ -29,8 +29,9 @@ with the story in the artist's own words.
   child's handwriting, so a signed surname or a dedication is only caught by looking:
   always review the image itself. The build *refuses* any JPEG, in `pieces/` or `site/`,
   that carries anything but the picture and a colour profile (EXIF, XMP, IPTC, a comment,
-  any other APP segment, bytes after the image), and any video with a date, a tag or
-  camera or location data.
+  any other APP segment, bytes after the image), any PNG in `site/` with text, EXIF, a date
+  or any chunk beyond the picture and its colour (`tEXt`, `zTXt`, `iTXt`, `eXIf`, `tIME`...),
+  and any video with a date, a tag or camera or location data.
 - **No scripts, no trackers, no third parties.** A Content-Security-Policy forbids them.
 - **Built to last decades.** Plain text sidecars next to plain JPEGs, one Python file
   with no dependencies. If trazos disappears, your archive is still readable.
@@ -210,8 +211,8 @@ its history even after you delete it. To keep the artwork out of every public hi
   concurrency: { group: pages, cancel-in-progress: true }
   jobs:
     site:
-      uses: jiru-labs/trazos/.github/workflows/site.yml@v0.21.0
-      with: { content: owner/site-contenido, trazos_ref: v0.21.0 }
+      uses: jiru-labs/trazos/.github/workflows/site.yml@v0.21.1
+      with: { content: owner/site-contenido, trazos_ref: v0.21.1 }
       secrets: { content_key: "${{ secrets.CONTENT_KEY }}" }
   ```
 

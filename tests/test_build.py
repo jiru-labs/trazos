@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -180,6 +181,67 @@ class JpegMetadataTests(Site):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+def png_chunk(kind, payload):
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+
+
+def png_with(data, kind, payload, where="start"):
+    """A clean PNG with one more chunk: right after IHDR, or after IEND (where="end")."""
+    if where == "end":
+        return data + png_chunk(kind, payload)
+    ihdr_end = 8 + 12 + struct.unpack(">I", data[8:12])[0]
+    return data[:ihdr_end] + png_chunk(kind, payload) + data[ihdr_end:]
+
+
+class PngMetadataTests(Site):
+    """A PNG in site/ (an icon, a share card) may carry the picture and colour information only."""
+    BAD = {
+        "tEXt": b"Author\0Colegio San X",
+        "zTXt": b"Comment\0\0" + zlib.compress(b"Colegio San X"),
+        "iTXt": b"Description\0\0\0es\0\0Colegio San X",
+        "eXIf": b"MM\0*\0\0\0\x08\0\0",
+        "tIME": struct.pack(">HBBBBB", 2023, 5, 1, 10, 0, 0),
+        "prVt": b"Colegio San X",  # any chunk not on the list: a private one can say anything
+    }
+
+    def clean(self):
+        return __import__("build").icon_png(8)
+
+    def put(self, rel, data):
+        p = self.site / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    def test_each_text_chunk_fails_the_build(self):
+        for kind, payload in self.BAD.items():
+            with self.subTest(kind):
+                self.put("site/apple-touch-icon.png", png_with(self.clean(), kind.encode("latin-1"), payload))
+                self.assert_fails(self.build_site(), "apple-touch-icon.png")
+
+    def test_nested_upper_case_and_trailing_data_fail(self):
+        self.put("site/img/card.PNG", png_with(self.clean(), b"tEXt", b"Title\0Colegio"))
+        self.assert_fails(self.build_site(), "card.PNG")
+        self.put("site/img/card.PNG", self.clean() + b"Colegio San X")
+        self.assert_fails(self.build_site(), "card.PNG")
+        self.put("site/img/card.PNG", png_with(self.clean(), b"tEXt", b"Title\0Colegio", where="end"))
+        self.assert_fails(self.build_site(), "card.PNG")
+
+    def test_not_a_png_is_named(self):
+        self.put("site/apple-touch-icon.png", (EXAMPLE / "pieces" / "2021-001.jpg").read_bytes())
+        self.assert_fails(self.build_site(), "apple-touch-icon.png")
+
+    def test_colour_chunks_pass(self):
+        data = self.clean()
+        for kind, payload in ((b"gAMA", struct.pack(">I", 45455)), (b"sRGB", b"\0"),
+                              (b"pHYs", struct.pack(">IIB", 2835, 2835, 1)),
+                              (b"iCCP", b"icc\0\0" + zlib.compress(bytes(128)))):
+            data = png_with(data, kind, payload)
+        self.put("site/apple-touch-icon.png", data)
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.pub / "apple-touch-icon.png").read_bytes(), data)
+
+
 class VideoMetadataTests(Site):
     def video(self, data):
         md = self.site / "pieces" / "2021-001.md"
@@ -236,6 +298,26 @@ class BadInputTests(Site):
     def test_year_from_edits_names_the_edit(self):
         (self.site / "edits" / "2021-001.json").write_text('{"year": "20x1"}', encoding="utf-8")
         self.assert_fails(self.build_site(), "2021-001.json")
+
+    def test_edit_fields_of_the_wrong_type(self):
+        for edit in ({"story": ["Una", "historia"]}, {"story": 7}, {"title": ["Luna"]}, {"title": None},
+                     {"tags": {"gato": 1}}, {"tags": ["gato"]}, {"technique": True}, {"artists": 3},
+                     {"year": 20.21}, {"year": True}, {"favourite": ["yes"]}):
+            with self.subTest(edit):
+                (self.site / "edits" / "2021-001.json").write_text(json.dumps(edit), encoding="utf-8")
+                r = self.build_site()
+                self.assert_fails(r, "2021-001.json")
+                self.assertIn(next(iter(edit)), r.stderr, "the message names the field")
+
+    def test_edit_numbers_and_booleans_that_always_worked(self):
+        (self.site / "edits" / "2021-001.json").write_text(
+            json.dumps({"year": 2020, "month": 7, "age": 5, "favourite": True, "hidden": False, "title": "Luna"}),
+            encoding="utf-8")
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        page = (self.pub / "piece" / "2021-001.html").read_text(encoding="utf-8")
+        self.assertIn("Luna ★", page)
+        self.assertIn("2020", page)
 
 
 class TagSlugTests(Site):

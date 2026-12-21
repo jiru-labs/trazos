@@ -35,6 +35,8 @@ FIELDS = ("id", "year", "month", "order", "age", "technique", "title", "tags", "
 # Hand-made ids look like 2026-001; tools/ingest.py uses a short content hash.
 ID_RE = re.compile(r"^(\d{4}-\d{3}|[0-9a-f]{10})$")
 AGE_RE = re.compile(r"^(\d+)(?:\s*[-–]\s*(\d+))?$")
+# Fields an edit may also give as a number or as true/false instead of text.
+EDIT_NUMBERS, EDIT_FLAGS = ("year", "month", "age"), ("favourite", "hidden", "video")
 
 STRINGS = {
     "es": {
@@ -266,6 +268,29 @@ def has_metadata(img):
     return ""
 
 
+# What a PNG may carry besides its picture: the image itself, colour and pixel-size information,
+# animation (APNG). Text (tEXt, zTXt, iTXt), EXIF (eXIf), a date (tIME) and any other chunk,
+# private ones included, may not.
+PNG_CHUNKS = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"cHRM", b"gAMA", b"iCCP", b"sBIT", b"sRGB",
+              b"cICP", b"mDCV", b"cLLI", b"bKGD", b"hIST", b"pHYs", b"acTL", b"fcTL", b"fdAT"}
+
+
+def png_metadata(img):
+    """What a PNG carries besides its picture ("" for nothing), like has_metadata for a JPEG."""
+    data = img.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        fail(f"{img.name}: not a PNG")
+    i = 8
+    while i + 8 <= len(data):
+        length, kind = int.from_bytes(data[i:i + 4], "big"), data[i + 4:i + 8]
+        if kind not in PNG_CHUNKS:
+            return f"a {kind.decode('latin-1')!r} chunk"
+        i += 12 + length
+        if kind == b"IEND":
+            return "data after the end of the image" if data[i:].strip(b"\0") else ""
+    return "an image cut short (no IEND)"
+
+
 def jpeg_size(img):
     """(width, height) from a JPEG's frame header, or None."""
     data = img.read_bytes()
@@ -323,14 +348,21 @@ def parse(path, pieces_dir):
         if not isinstance(edited, dict):
             fail(f"{edits.name}: must be a JSON object of fields")
         for key, value in edited.items():
+            if key == "frame":
+                check_frame(edits.name, value)  # the admin's image edit: already baked into the JPEGs
+                continue
+            if key not in FIELDS + ("story",) or key in ("id", "order"):
+                fail(f"{edits.name}: unknown field {key!r}")
+            # The admin writes text. A number (year, month, age) or true/false (favourite...) written
+            # by hand has always worked; anything else (a list, null) would be published as its Python repr.
+            ok = (isinstance(value, str) or key in EDIT_NUMBERS and type(value) is int
+                  or key in EDIT_FLAGS and type(value) is bool)
+            if not ok:
+                fail(f"{edits.name}: {key} must be text, not {json.dumps(value)[:40]}")
             if key == "story":
                 body = value
-            elif key == "frame":
-                check_frame(edits.name, value)  # the admin's image edit: already baked into the JPEGs
-            elif key in FIELDS and key not in ("id", "order"):
-                meta[key] = str(value)
             else:
-                fail(f"{edits.name}: unknown field {key!r}")
+                meta[key] = str(value)
     for key in ("id", "year"):
         if not meta.get(key):
             fail(f"{path.name}: {key} is required")
@@ -825,8 +857,9 @@ def build(root):
     pieces = [p for p in pieces if not p["hidden"]]
     extra = root / "site"
     for f in sorted(extra.rglob("*")) if extra.is_dir() else ():
-        if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg"):
-            found = has_metadata(f)
+        check = {".jpg": has_metadata, ".jpeg": has_metadata, ".png": png_metadata}.get(f.suffix.lower())
+        if f.is_file() and check:
+            found = check(f)
             if found:
                 fail(f"site/{f.relative_to(extra).as_posix()}: still carries metadata ({found}); save it again without it")
 

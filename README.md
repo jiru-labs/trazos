@@ -21,11 +21,16 @@ with the story in the artist's own words.
   notice on every page reserving text-and-data mining under Art. 4(3) of the EU DSM
   Directive. Honest limit: these are requests plus a legal reservation. A static host
   cannot *block* a rude bot; for that, put a proxy with bot blocking (e.g. Cloudflare) in front.
-- **Nothing leaks from the photo.** `tools/prepare.sh` strips EXIF/GPS/camera data
-  and OCRs the image, which catches printed text such as a school stamp. OCR does
-  **not** read a child's handwriting, so a signed surname or a dedication is only
-  caught by looking: always review the image itself. The build *refuses* any JPEG
-  that still carries EXIF or XMP.
+  With `protect = false` search engines may index the site, but `robots.txt` still names the
+  AI crawlers and refuses them.
+- **No metadata leaks from the photo.** `tools/ingest.py` and `tools/prepare.sh` write
+  only the picture (no EXIF, GPS, camera, date or comment), and `prepare.sh` OCRs the
+  image, which catches printed text such as a school stamp. OCR does **not** read a
+  child's handwriting, so a signed surname or a dedication is only caught by looking:
+  always review the image itself. The build *refuses* any JPEG, in `pieces/` or `site/`,
+  that carries anything but the picture and a colour profile (EXIF, XMP, IPTC, a comment,
+  any other APP segment, bytes after the image), and any video with a date, a tag or
+  camera or location data.
 - **No scripts, no trackers, no third parties.** A Content-Security-Policy forbids them.
 - **Built to last decades.** Plain text sidecars next to plain JPEGs, one Python file
   with no dependencies. If trazos disappears, your archive is still readable.
@@ -94,7 +99,9 @@ python3 build.py path/to/your-archive
   plays in every browser (H.264, long side at most 1280 px), **without sound** and with every
   tag dropped (a phone video carries its GPS position, the phone model and the date), plus a
   poster frame for the grid. A 31 s iPhone clip went from 11.3 MB to 5.4 MB. On its page the
-  video starts by itself and loops, silent, like a GIF; grids load only the poster. Without ffmpeg, videos are skipped and kept as they were.
+  video starts by itself and loops, silent, like a GIF (unless the visitor's system asks for reduced motion: then it waits for play); grids load only the poster. Without ffmpeg, videos are skipped and kept as they were.
+- A file that cannot be read (cut short, an `año:` that is not a year) is skipped with a
+  warning; the rest is ingested, and its piece, if it had one, stays as it was.
 - Ids are a short hash of the original, so renaming a file updates the piece in place, and
   deleting it removes the piece. An empty source folder is refused, never read as "delete all".
 - The birthdate is only used to compute ages; it is never written to the archive.
@@ -121,7 +128,8 @@ A piece is three files in `pieces/`, named `<year>-<nnn>` (or a 10-character has
 2026-001.mp4        only for a video (`video: yes` in the sidecar); the .jpg is its poster
 ```
 
-`build.py` refuses an MP4 that still carries location or camera tags, as it refuses a JPEG with EXIF.
+`build.py` refuses an MP4 that still carries a date (creation or modification time), a tag
+(title, date, comment...), XMP or location or camera data, as it refuses a JPEG with EXIF.
 
 ```
 ---
@@ -143,7 +151,7 @@ Only `id` and `year` are required. `month` is 1–12 (leave it out when you don'
 ## Admin mode
 
 Add `admin = "owner/repo"` to `trazos.toml` (and, optionally, `admin_committer = "Name <email>"`
-for the commits) and the site gets an **Entrar / Log in** link in the footer and a login page
+for the commits; the admin reads it from the repo after logging in, it is never published) and the site gets an **Entrar / Log in** link in the footer and a login page
 at `/admin/`. There is no server: the page is static, and your browser edits the repo through
 the GitHub API, so GitHub Pages republishes the site 1–2 minutes after each save.
 
@@ -173,7 +181,8 @@ the GitHub API, so GitHub Pages republishes the site 1–2 minutes after each sa
   `edits/<id>.json`. Strong crops keep their native resolution without upscaling, so a tight crop
   has fewer pixels. Videos are not framed. Test: `tests/admin-frame.mjs`.
 - **Take a piece off the site** without deleting it: tick *Off the site* (`hidden: yes`). Its
-  pages and images are left out of the build and of the admin's public `data.json`; the photo
+  pages and images are left out of the build and of the admin's `data.json` (public, so it
+  holds only what the pages show: no month, no story or title as first written); the photo
   stays in the repo, and the admin lists it under *Off the site* (image fetched with the token)
   so you can bring it back.
 - **Sync now** (`admin_sync = true`): a button that moves the `sync` branch (it rewrites
@@ -201,8 +210,8 @@ its history even after you delete it. To keep the artwork out of every public hi
   concurrency: { group: pages, cancel-in-progress: true }
   jobs:
     site:
-      uses: jiru-labs/trazos/.github/workflows/site.yml@v0.20.1
-      with: { content: owner/site-contenido, trazos_ref: v0.20.1 }
+      uses: jiru-labs/trazos/.github/workflows/site.yml@v0.21.0
+      with: { content: owner/site-contenido, trazos_ref: v0.21.0 }
       secrets: { content_key: "${{ secrets.CONTENT_KEY }}" }
   ```
 
@@ -221,7 +230,8 @@ dispatch afterwards: `POST /repos/owner/site/actions/workflows/pages.yml/dispatc
 python3 build.py path/to/your-archive    # writes path/to/your-archive/public
 ```
 
-Python 3.11+, standard library only.
+Python 3.11+, standard library only. Tests: `python3 -m unittest discover -s tests` (the ingest
+tests need `tools/requirements.txt`, the video ones `ffmpeg`).
 
 ## En español
 
@@ -235,7 +245,8 @@ nunca lugares. Y viene protegido por defecto: fuera de buscadores y rastreadores
 (robots.txt con ~30 bots por nombre, `ai.txt`, TDMRep) y con una reserva de derechos de
 minería de datos en cada página (art. 4.3 de la Directiva (UE) 2019/790). Quita los metadatos de las
 fotos y lee el texto de la imagen para que revises que no se vea un apellido o el
-nombre de un colegio. El build se niega a publicar una imagen con EXIF. Sin scripts ni
+nombre de un colegio. El build se niega a publicar una imagen con cualquier metadato (EXIF, XMP,
+IPTC, un comentario) o un vídeo con fecha o etiquetas. Sin scripts ni
 rastreadores. Los originales se quedan contigo y en git solo entran las copias para la web.
 
 Lo más cómodo: una carpeta con los originales y `tools/ingest.py` (arriba). Lo que está en la

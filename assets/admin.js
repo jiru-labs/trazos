@@ -126,13 +126,24 @@ async function getFile(p, auth) {
   const j = await gh(repoPath(p), { allow404: true, auth });
   return j && { sha: j.sha, text: dec.decode(unb64(j.content)) };
 }
-function commitBody(message, extra) {
-  const m = /^(.+) <(.+)>$/.exec(data.committer || "");
-  return JSON.stringify({ message, ...(m ? { committer: { name: m[1], email: m[2] } } : {}), ...extra });
+// `admin_committer` signs the commits. It is read from trazos.toml with the token, never from
+// data.json: that file is public, and a name and an email are not the site's to show.
+let committer;  // undefined: not read yet; null: none set
+async function committerOf() {
+  if (committer === undefined) {
+    const f = await getFile("trazos.toml");
+    const m = /^(.+) <(.+)>$/.exec((f && tomlGet(f.text, "admin_committer")) || "");
+    committer = m ? { name: m[1], email: m[2] } : null;
+  }
+  return committer;
 }
-const putFile = (p, text, sha, message) => gh(repoPath(p), { method: "PUT",
-  body: commitBody(message, { content: b64(enc.encode(text)), ...(sha ? { sha } : {}) }) });
-const deleteFile = (p, sha, message) => gh(repoPath(p), { method: "DELETE", body: commitBody(message, { sha }) });
+async function commitBody(message, extra) {
+  const who = await committerOf();
+  return JSON.stringify({ message, ...(who ? { committer: who } : {}), ...extra });
+}
+const putFile = async (p, text, sha, message) => gh(repoPath(p), { method: "PUT",
+  body: await commitBody(message, { content: b64(enc.encode(text)), ...(sha ? { sha } : {}) }) });
+const deleteFile = async (p, sha, message) => gh(repoPath(p), { method: "DELETE", body: await commitBody(message, { sha }) });
 // With `admin_deploy` the site repo does not see our commits: ask its pages.yml to run.
 const dispatch = () => gh(`/repos/${data.deploy}/actions/workflows/pages.yml/dispatches`,
   { method: "POST", body: JSON.stringify({ ref: "main" }) });
@@ -151,7 +162,7 @@ async function requestSync() {
   const f = await gh(repoPath("sync-request.json") + "?ref=sync", { allow404: true });
   const text = JSON.stringify({ requested: new Date().toISOString() }) + "\n";
   await gh(repoPath("sync-request.json"), { method: "PUT",
-    body: commitBody("Admin: sincronizar", { content: b64(enc.encode(text)), branch: "sync", ...(f ? { sha: f.sha } : {}) }) });
+    body: await commitBody("Admin: sincronizar", { content: b64(enc.encode(text)), branch: "sync", ...(f ? { sha: f.sha } : {}) }) });
 }
 function syncBox() {
   const out = h("div"), btn = h("button", { type: "button", onclick: async () => {
@@ -247,7 +258,8 @@ function setupView(back) {
   show(h("section", { class: "login" }, h("h1", {}, T.setup), h("p", {}, h("small", {}, fmt(T.setup_help) + (data.deploy ? fmt(T.setup_deploy) : ""))), out, form, back));
 }
 
-// Pieces taken off the site are not in data.json (it is public): read them from the repo.
+// Pieces taken off the site are not in data.json (it is public), nor is any piece's sidecar as
+// written (the admin's "from the file" values) or its month: read them from the repo.
 function frontMatter(text) {
   const m = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(text);
   if (!m) return null;
@@ -271,8 +283,8 @@ async function loadRemoved() {
     if (!base) continue;
     const cur = { ...base, ...(ed ? JSON.parse(ed.text) : {}) };
     if (!isYes(cur.hidden)) continue;  // not hidden: just not built yet (a fresh ingest)
-    data.pieces.push({ id, year: +cur.year || 0, month: cur.month ? +cur.month : null, order: +base.order || 0,
-      title: cur.title || "", base, hidden: true, edited: !!ed, fromRepo: true });
+    data.pieces.push({ id, year: +cur.year || 0, title: cur.title || "", technique: cur.technique || "",
+      base, hidden: true, edited: !!ed, fromRepo: true });
   }
 }
 // The published images of a hidden piece (or one just brought back, until the rebuild) are gone: fetch it from the repo with the token.
@@ -299,9 +311,8 @@ async function listView() {
     h("span", {}, p.title || T.untitled, p.edited && !p.hidden ? h("small", { class: "badge" }, " · " + T.edited) : null,
       p.hidden ? h("small", { class: "badge" }, " · " + T.badge_removed) : null));
   const years = [...new Set(shown.map((p) => p.year))].sort((a, b) => b - a);
-  for (const y of years) {
-    const items = shown.filter((p) => p.year === y).sort((a, b) =>
-      (a.month == null) - (b.month == null) || (b.month || 0) - (a.month || 0) || b.order - a.order || (a.id < b.id ? -1 : 1));
+  for (const y of years) {  // data.json lists the pieces in the timeline's order; one brought back goes last
+    const items = shown.filter((p) => p.year === y);
     parts.push(h("section", {}, h("h2", {}, String(y)), h("div", { class: "grid" }, items.map(card))));
   }
   if (removed.length) parts.push(h("section", {}, h("h2", {}, T.removed), h("div", { class: "grid" }, removed.map(card))));
@@ -325,9 +336,9 @@ async function pieceView(id) {
   const p = data.pieces.find((x) => x.id === id);
   if (!p) return listView();  // unknown id: back to the list
   show(h("p", {}, T.loading));
-  const file = await getFile(`edits/${id}.json`);
+  const [file, md] = await Promise.all([getFile(`edits/${id}.json`), getFile(`pieces/${id}.md`)]);
   const edits = file ? JSON.parse(file.text) : {};
-  const base = p.base, cur = { ...base, ...edits };
+  const base = p.base = (md && frontMatter(md.text)) || {}, cur = { ...base, ...edits };
   const months = T.months.split(" ");
   const hint = (k, shown) => (String(base[k] || "") !== String(cur[k] || "")
     ? h("small", {}, ` (${T.original}: ${shown !== undefined ? shown : base[k] || "—"})`) : null);
@@ -355,6 +366,7 @@ async function pieceView(id) {
       if (Object.keys(next).length) await putFile(`edits/${id}.json`, JSON.stringify(next, null, 1) + "\n", file && file.sha, `Admin: ${id}`);
       else if (file) await deleteFile(`edits/${id}.json`, file.sha, `Admin: ${id} (original)`);
       p.title = next.title || base.title;
+      p.technique = next.technique || base.technique || "";
       p.edited = Object.keys(next).length > 0;
       p.hidden = off;
       const note = await republish();
@@ -520,7 +532,7 @@ async function commitFiles(changes, message) {
   for (let attempt = 0; ; attempt++) {  // someone else committed meanwhile (an ingest): rebase once
     const ref = await gh(`${base}/git/ref/heads/${branch}`), parent = await gh(`${base}/git/commits/${ref.object.sha}`);
     const t = await gh(`${base}/git/trees`, { method: "POST", body: JSON.stringify({ base_tree: parent.tree.sha, tree }) });
-    const m = /^(.+) <(.+)>$/.exec(data.committer || ""), who = m ? { name: m[1], email: m[2] } : undefined;
+    const who = await committerOf();
     const c = await gh(`${base}/git/commits`, { method: "POST",
       body: JSON.stringify({ message, tree: t.sha, parents: [ref.object.sha], ...(who ? { author: who, committer: who } : {}) }) });
     try { return await gh(`${base}/git/refs/heads/${branch}`, { method: "PATCH", body: JSON.stringify({ sha: c.sha }) }); }
@@ -723,10 +735,10 @@ async function settingsView() {
     busy(form, true);
     try {
       let note = null;
-      if (t !== toml) { await putFile("trazos.toml", t, file.sha, "Admin: ajustes"); note = await republish(); }
+      if (t !== toml) { await putFile("trazos.toml", t, file.sha, "Admin: ajustes"); committer = undefined; note = await republish(); }
       // data.json is rebuilt with the site; until then the pieces use the new list from here.
       data.techniques = uniq([...(tech.length ? tech : data.default_techniques || []),
-        ...data.pieces.map((p) => String(p.base.technique || ""))]);
+        ...data.pieces.flatMap((p) => String(p.technique || "").split(","))]);
       await settingsView();
       app.querySelector("form").before(savedMsg(note));
     } catch (err) {

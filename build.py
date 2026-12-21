@@ -78,15 +78,17 @@ STRINGS = {
 GITHUB_MARK = ('<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false">'
                '<path fill="currentColor" d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>')
 # Crawlers that only obey a robots.txt group naming them. `User-agent: *` already covers the
-# rest; naming them costs nothing and closes that gap. AI training and AI search first.
-BLOCKED_BOTS = (
+# rest; naming them costs nothing and closes that gap. AI training and AI search first: those
+# are refused even when `protect` is off; search engines only when it is on.
+AI_BOTS = (
     "GPTBot", "ChatGPT-User", "OAI-SearchBot", "ClaudeBot", "Claude-User", "Claude-SearchBot",
     "anthropic-ai", "Google-Extended", "GoogleOther", "Applebot-Extended", "CCBot", "PerplexityBot",
     "Perplexity-User", "Bytespider", "meta-externalagent", "meta-externalfetcher", "FacebookBot",
     "Amazonbot", "cohere-ai", "cohere-training-data-crawler", "Diffbot", "DuckAssistBot",
     "MistralAI-User", "YouBot", "Timpibot", "ImagesiftBot", "Omgilibot", "img2dataset",
-    "AI2Bot", "PetalBot", "Googlebot-Image", "bingbot", "Googlebot",
+    "AI2Bot",
 )
+BLOCKED_BOTS = AI_BOTS + ("PetalBot", "Googlebot-Image", "bingbot", "Googlebot")
 # Link-preview fetchers (WhatsApp, Telegram, Signal goes client-side...): they read one page when
 # someone shares a link, to draw its card, and do not index. `protect` lets them in so a shared
 # link shows the title and picture; search engines and AI crawlers stay out.
@@ -150,32 +152,118 @@ def load_config(root):
 # Atoms a camera or phone leaves in a video: where (GPS), with what, and by whom.
 VIDEO_META = (b"\xa9xyz", b"com.apple.quicktime.location", b"com.apple.quicktime.make",
               b"com.apple.quicktime.model", b"\xa9mak", b"\xa9mod", b"loci")
+# Boxes that hold other boxes on the way to the headers and tags; the media itself is not read.
+MP4_CONTAINERS = {b"moov", b"trak", b"mdia"}
+
+
+def mp4_boxes(data, start, end):
+    """(type, payload start, end) of each box in data[start:end]."""
+    i = start
+    while i + 8 <= end:
+        size, kind = int.from_bytes(data[i:i + 4], "big"), data[i + 4:i + 8]
+        head = 8
+        if size == 1:
+            size, head = int.from_bytes(data[i + 8:i + 16], "big"), 16
+        elif size == 0:
+            size = end - i
+        if size < head or i + size > end:
+            return
+        yield kind, i + head, i + size
+        i += size
+
+
+def mp4_tags(data, start, end, where):
+    """What a udta or meta box says beyond a handler and an empty item list, or ""."""
+    if where == b"meta" and data[start:start + 4] == b"\0\0\0\0":
+        start += 4  # ISO meta is a full box (version and flags); QuickTime's is not
+    pos = start
+    for kind, a, b in mp4_boxes(data, start, end):
+        pos = b
+        if where == b"udta" and kind == b"meta":
+            found = mp4_tags(data, a, b, b"meta")
+        elif where == b"meta" and kind == b"hdlr" or where == b"meta" and kind == b"ilst" and a == b:
+            found = ""
+        else:
+            found = f"a {kind.decode('latin-1')!r} tag"
+        if found:
+            return found
+    return "" if pos == end else f"an unreadable {where.decode()} box"
 
 
 def video_has_metadata(path):
-    """True if an MP4 still carries location or camera atoms. ingest.py writes none."""
+    """What an MP4 still says about where, when, with what or by whom ("" for nothing): camera and
+    location atoms, a creation or modification time, any tag (title, date, comment...) or XMP.
+    ingest.py writes none of them."""
     data = path.read_bytes()
     if data[4:8] != b"ftyp":
         fail(f"{path.name}: not an MP4")
-    return any(atom in data for atom in VIDEO_META)
+    if any(atom in data for atom in VIDEO_META):
+        return "location or camera atoms"
+
+    def walk(start, end):
+        for kind, a, b in mp4_boxes(data, start, end):
+            if kind in (b"mvhd", b"tkhd", b"mdhd"):
+                n = 8 if data[a] == 1 else 4  # version 1 stores 64-bit times
+                if any(data[a + 4:a + 4 + 2 * n]):
+                    return f"a date ({kind.decode()} creation or modification time)"
+            elif kind in (b"udta", b"meta"):
+                found = mp4_tags(data, a, b, kind)
+                if found:
+                    return found
+            elif kind == b"uuid":
+                return "a uuid box (XMP)"
+            elif kind in MP4_CONTAINERS:
+                found = walk(a, b)
+                if found:
+                    return found
+        return ""
+    return walk(0, len(data))
 
 
 def has_metadata(img):
-    """True if a JPEG still has an EXIF or XMP segment. A built site must never leak them."""
+    """What a JPEG carries besides its picture ("" for nothing). A built site must never leak it.
+    Only an APP0 JFIF header (with no thumbnail) and an APP2 ICC colour profile may stay; EXIF and XMP (APP1), IPTC
+    (APP13), comments (COM), any other APPn, and bytes after the end of the image may not, in
+    front of the picture or between its scans."""
     data = img.read_bytes()
     if data[:2] != b"\xff\xd8":
         fail(f"{img.name}: not a JPEG")
-    i = 2
-    while i + 4 <= len(data) and data[i] == 0xFF:
+    names = {0xE1: "EXIF or XMP (APP1)", 0xED: "IPTC (APP13)", 0xFE: "a comment (COM)"}
+    i, n = 2, len(data)
+    while i + 2 <= n:
+        if data[i] != 0xFF:
+            return f"bytes outside any segment at {i}"
         marker = data[i + 1]
-        if marker == 0xDA:  # start of scan: no more metadata segments
-            return False
+        if marker == 0xFF:  # fill byte
+            i += 1
+            continue
+        if marker == 0xD9:  # end of image
+            return "data after the end of the image" if data[i + 2:].strip(b"\0") else ""
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # no length
+            i += 2
+            continue
         length = int.from_bytes(data[i + 2:i + 4], "big")
         seg = data[i + 4:i + 2 + length]
-        if marker == 0xE1 and (seg.startswith(b"Exif\0") or seg.startswith(b"http://ns.adobe.com/xap")):
-            return True
+        if marker == 0xE0 and seg.startswith(b"JFIF\0") and not any(seg[12:14]):
+            pass  # JFIF without its own thumbnail, which could still show what a framing left out
+        elif marker == 0xE2 and seg.startswith(b"ICC_PROFILE\0"):
+            pass
+        elif 0xE0 <= marker <= 0xEF or marker == 0xFE:
+            return names.get(marker, f"an APP{marker - 0xE0} segment")
         i += 2 + length
-    return False
+        if marker == 0xDA:  # the compressed picture runs to the next marker that is not a stuffed 0xFF00 or a restart
+            while True:
+                j = data.find(b"\xff", i)
+                if j < 0 or j + 1 >= n:
+                    return ""  # cut short: nothing after it to read
+                if data[j + 1] == 0 or 0xD0 <= data[j + 1] <= 0xD7:
+                    i = j + 2
+                elif data[j + 1] == 0xFF:
+                    i = j + 1
+                else:
+                    i = j
+                    break
+    return ""
 
 
 def jpeg_size(img):
@@ -226,8 +314,15 @@ def parse(path, pieces_dir):
     meta, body = sidecar(path)
     # Hand edits (the /admin/ page) win over the ingested sidecar, which a re-ingest rewrites.
     edits = pieces_dir.parent / "edits" / f"{path.stem}.json"
+    edited = {}
     if edits.exists():
-        for key, value in json.loads(edits.read_text(encoding="utf-8")).items():
+        try:
+            edited = json.loads(edits.read_text(encoding="utf-8"))
+        except ValueError as err:
+            fail(f"{edits.name}: not valid JSON ({err})")
+        if not isinstance(edited, dict):
+            fail(f"{edits.name}: must be a JSON object of fields")
+        for key, value in edited.items():
             if key == "story":
                 body = value
             elif key == "frame":
@@ -245,8 +340,9 @@ def parse(path, pieces_dir):
         img = pieces_dir / f"{path.stem}{suffix}"
         if not img.exists():
             fail(f"{path.name}: {img.name} is missing")
-        if has_metadata(img):
-            fail(f"{img.name}: still carries EXIF/XMP metadata (GPS, camera, date); run tools/prepare.sh")
+        found = has_metadata(img)
+        if found:
+            fail(f"{img.name}: still carries metadata ({found}); make it again with tools/ingest.py or tools/prepare.sh")
     # The image's address carries a fingerprint of its bytes (`img/<id>.jpg?v=…`): Pages serves images
     # with max-age=600 under the same name, so a reframed or reprocessed image would stay stale in a
     # browser for up to 10 minutes; a new fingerprint is a new address and shows at once.
@@ -257,8 +353,11 @@ def parse(path, pieces_dir):
         mp4 = pieces_dir / f"{path.stem}.mp4"
         if not mp4.exists():
             fail(f"{path.name}: video: yes but {mp4.name} is missing")
-        if video_has_metadata(mp4):
-            fail(f"{mp4.name}: still carries location or camera metadata; make it again with tools/ingest.py")
+        found = video_has_metadata(mp4)
+        if found:
+            fail(f"{mp4.name}: still carries metadata ({found}); make it again with tools/ingest.py")
+    if not re.fullmatch(r"[0-9]{4}", str(meta["year"])):
+        fail(f"{edits.name if 'year' in edited else path.name}: year {meta['year']!r} must be four digits, like 2026")
     meta["year"] = int(meta["year"])
     if meta.get("age"):
         m_age = AGE_RE.match(meta["age"])
@@ -288,22 +387,49 @@ def parse(path, pieces_dir):
     return meta
 
 
-def media(site, p, label):
+def media(site, p, label, lang=""):
     """The piece itself: its image, or its video with the image as poster.
 
     Videos are silent, so they start on their own and loop, like a GIF: the page has no
     JavaScript (CSP script-src 'none'), and with preload="none" a click or tap on the picture
     did nothing, only the small play button worked. Muted autoplay is allowed everywhere.
+    Someone who asked their system for reduced motion gets a second copy instead, which only
+    plays when they press play: without a script, style.css picks one by that setting.
     Grids still load only the poster; the video loads on its own page."""
     src, v = f'../{site.base}img/{e(p["id"])}', f'?v={p["v"]}'
     if p.get("video"):
-        return (f'<video controls muted autoplay loop playsinline preload="auto" poster="{src}.jpg{v}" aria-label="{e(label)}">'
-                f'<source src="{src}.mp4{v}" type="video/mp4"></video>')
-    return f'<img src="{src}.jpg{v}" alt="{e(label)}">'
+        same = f'muted playsinline poster="{src}.jpg{v}" aria-label="{e(label)}"{lang}><source src="{src}.mp4{v}" type="video/mp4"></video>'
+        return (f'<video class="moving" controls autoplay loop preload="auto" {same}'
+                f'<video class="still" controls preload="metadata" {same}')
+    size = jpeg_size(site.pieces_dir / f"{p['id']}.jpg")
+    wh = f' width="{size[0]}" height="{size[1]}"' if size else ""
+    return f'<img src="{src}.jpg{v}"{wh} alt="{e(label)}"{lang}>'
 
 
 def slug(t):
     return re.sub(r"[^\w-]+", "-", t, flags=re.U).strip("-")
+
+
+def tag_slugs(tags):
+    """Each tag's page name. Two tags can make the same slug ("gato azul", "gato-azul") or none
+    ("!!"): those get a numbered one ("gato-azul-2", "tag"), the tag written exactly as its
+    slug keeping the plain name. A slug only one tag makes keeps its address."""
+    groups = {}
+    for x in tags:
+        groups.setdefault(slug(x), []).append(x)
+    out = {xs[0]: s for s, xs in groups.items() if s and len(xs) == 1}
+    used = set(out.values())
+    for s, xs in sorted(groups.items()):
+        if s and len(xs) == 1:
+            continue
+        for x in sorted(xs, key=lambda x: (x != s, x)):
+            name, n = s or "tag", 1
+            while name in used:
+                n += 1
+                name = f"{s or 'tag'}-{n}"
+            out[x] = name
+            used.add(name)
+    return out
 
 
 def e(s):
@@ -322,6 +448,9 @@ class Site:
             self.title = cfg["title"]
         else:
             self.title = cfg.get(f"title_{lang}") or self.t["default_title"].format(artist=cfg["artist"])
+        # Titles, stories and tags are shown as written, in the site's language: marked so on the
+        # other languages' pages, so a screen reader reads them with the right voice.
+        self.written = "" if lang == cfg["lang"] else f' lang="{e(cfg["lang"])}"'
 
     def href(self, lang, path, up):
         """Relative link from the current page to `path` in `lang`."""
@@ -449,10 +578,11 @@ class Site:
         cards = []
         for p in items:
             label = p.get("title") or self.t["untitled"]
+            # alt="": the caption under the picture already names the link.
             cards.append(
                 f'<a class="card{" video" if p.get("video") else ""}" href="{up}piece/{e(p["id"])}.html">'
-                f'<img src="{res}img/{e(p["id"])}-thumb.jpg?v={p["v"]}" alt="{e(label)}" loading="lazy">'
-                f'<span>{e(label)}</span></a>'
+                f'<img src="{res}img/{e(p["id"])}-thumb.jpg?v={p["v"]}" alt="" loading="lazy">'
+                f'<span{self.written if p.get("title") else ""}>{e(label)}</span></a>'
             )
         return '<div class="grid">' + "".join(cards) + "</div>"
 
@@ -520,6 +650,12 @@ def icons(out):
     (out / "apple-touch-icon.png").write_bytes(icon_png(180))
 
 
+def refuse_ai(out):
+    """`protect = false`: search engines may index the site, AI crawlers still may not."""
+    named = "".join(f"User-agent: {b}\nDisallow: /\n\n" for b in AI_BOTS)
+    (out / "robots.txt").write_text(named + "User-agent: *\nAllow: /\n")
+
+
 def protect(out):
     """Every machine-readable 'no' there is. Polite bots obey; the rest meet the legal reservation."""
     named = "".join(f"User-agent: {b}\nDisallow: /\n\n" for b in BLOCKED_BOTS)
@@ -561,16 +697,13 @@ def admin_page(root, out, cfg, pieces):
     if key.exists():
         shutil.copy(key, d / "key.json")
     raw = tomllib.loads((root / "trazos.toml").read_text(encoding="utf-8"))
-    items = []
-    for p in pieces:
-        meta, story = sidecar(root / "pieces" / f"{p['id']}.md")
-        base = {k: meta.get(k, "") for k in FIELDS if k not in ("id", "order")}
-        base["story"] = story.strip()
-        items.append({"id": p["id"], "v": p["v"], "year": p["year"], "month": p["month"], "order": p["order"],
-                      "title": p.get("title", ""), "base": base})
+    # data.json is public, like every file of the site: it holds only what the pages already show,
+    # in the timeline's order. The sidecar as written (before the admin's edits), the month and
+    # `admin_committer` are read by the admin through the GitHub API, after logging in.
+    items = [{"id": p["id"], "v": p["v"], "year": p["year"], "title": p.get("title", ""),
+              "technique": p.get("technique", "")} for p in newest_first(pieces)]
     data = {"repo": cfg["admin"], "deploy": cfg.get("admin_deploy", ""), "sync": cfg.get("admin_sync") is True,
             "lang": cfg["lang"],
-            "committer": cfg.get("admin_committer", ""),
             "settings": {k: raw.get(k) for k in ("title", "artist", "lang", "rights", "protect") if k in raw},
             "techniques": techniques(cfg, pieces), "default_techniques": STRINGS[cfg["lang"]]["techniques"],
             "pieces": items}
@@ -610,6 +743,12 @@ def summary(site, pieces):
     return site.t[key].format(artist=cfg["artist"], n=len(pieces), first=years[0], last=years[-1])
 
 
+def newest_first(pieces):
+    """The timeline's order: newest year first, and inside a year December back to January,
+    undated months last."""
+    return sorted(pieces, key=lambda p: (-p["year"], p["month"] is None, -(p["month"] or 0), -p["order"], p["id"]))
+
+
 def write_language(site, pieces, out):
     """Every public page in one language; returns the tags."""
     t = site.t
@@ -629,9 +768,7 @@ def write_language(site, pieces, out):
     if pieces:
         parts = []
         for year in sorted({p["year"] for p in pieces}, reverse=True):
-            # Newest first inside the year too: December back to January, undated months last.
-            items = sorted((p for p in pieces if p["year"] == year),
-                           key=lambda p: (p["month"] is None, -(p["month"] or 0), -p["order"], p["id"]))
+            items = newest_first(p for p in pieces if p["year"] == year)
             ages = sorted({a for p in items for a in p.get("age_span", [])})
             sub = f" <small>({e(site.ages(ages))})</small>" if ages else ""
             parts.append(f'<section><h2 id="y{year}">{year}{sub}</h2>{site.grid(items)}</section>')
@@ -642,29 +779,34 @@ def write_language(site, pieces, out):
         body = (f'<p class="about">{e(about)}</p>\n' if about else "") + "\n".join(parts)
     else:
         body = f'<p class="empty">{t["empty"]}</p>'
+    # The header already shows the title; the page's one heading is for screen readers and outlines.
+    body = f'<h1 class="visually-hidden">{e(site.title)}</h1>\n{body}'
     write("index.html", site.page(site.title, body, "index.html", cover, summary(site, pieces)))
 
+    tags = sorted({x for p in pieces for x in p["tags"]})
+    slugs = tag_slugs(tags)
+    w = site.written
     for p in pieces:
         label = p.get("title") or t["untitled"]
         names = p["artists"]
         by = t["by"].format(names=", ".join(names[:-1]) + t["and"] + names[-1] if len(names) > 1 else names[0]) if names else ""
         facts = " · ".join(x for x in (by, str(p["year"]), site.age(p["age"]) if p.get("age") else "",
                                        site.technique(p.get("technique"))) if x)
-        tags = "".join(f'<a href="../tag/{e(slug(x))}.html">{e(x)}</a>' for x in p["tags"])
-        story = "".join(f"<p>{e(s)}</p>" for s in p["story"])
+        tag_links = "".join(f'<a href="../tag/{e(slugs[x])}.html"{w}>{e(x)}</a>' for x in p["tags"])
+        story = "".join(f"<p{w}>{e(s)}</p>" for s in p["story"])
+        titled = w if p.get("title") else ""
         body = (
-            f'<article class="piece">{media(site, p, label)}'
-            f"<h1>{e(label)}{' ★' if p['favourite'] else ''}</h1><p class=\"facts\">{e(facts)}</p>"
-            f"{story}<p class=\"tags\">{tags}</p></article>"
+            f'<article class="piece">{media(site, p, label, titled)}'
+            f"<h1{titled}>{e(label)}{' ★' if p['favourite'] else ''}</h1><p class=\"facts\">{e(facts)}</p>"
+            f"{story}<p class=\"tags\">{tag_links}</p></article>"
         )
         write(f"piece/{p['id']}.html", site.page(label, body, f"piece/{p['id']}.html", p, facts))
 
-    tags = sorted({x for p in pieces for x in p["tags"]})
     for x in tags:
         items = [p for p in pieces if x in p["tags"]]
-        write(f"tag/{slug(x)}.html", site.page(x, f"<h1>{e(x)}</h1>{site.grid(items, 1)}", f"tag/{slug(x)}.html", items[-1]))
+        write(f"tag/{slugs[x]}.html", site.page(x, f"<h1{w}>{e(x)}</h1>{site.grid(items, 1)}", f"tag/{slugs[x]}.html", items[-1]))
     links = "".join(
-        f'<a href="tag/{e(slug(x))}.html">{e(x)} <small>{sum(x in p["tags"] for p in pieces)}</small></a>'
+        f'<a href="tag/{e(slugs[x])}.html"{w}>{e(x)} <small>{sum(x in p["tags"] for p in pieces)}</small></a>'
         for x in tags) or f'<span class="empty">{t["no_tags"]}</span>'
     write(TAGS_PAGE, site.page(t["tags"], f'<h1>{t["tags"]}</h1><p class="tags">{links}</p>', TAGS_PAGE, cover))
 
@@ -681,6 +823,12 @@ def build(root):
     pieces_dir, out = root / "pieces", root / "public"
     pieces = sorted((parse(p, pieces_dir) for p in pieces_dir.glob("*.md")), key=lambda p: (p["year"], p["order"], p["id"]))
     pieces = [p for p in pieces if not p["hidden"]]
+    extra = root / "site"
+    for f in sorted(extra.rglob("*")) if extra.is_dir() else ():
+        if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg"):
+            found = has_metadata(f)
+            if found:
+                fail(f"site/{f.relative_to(extra).as_posix()}: still carries metadata ({found}); save it again without it")
 
     if out.exists():
         shutil.rmtree(out)
@@ -691,10 +839,11 @@ def build(root):
     icons(out)
     if cfg["protect"]:
         protect(out)
+    else:
+        refuse_ai(out)
     for p in pieces:
         for suffix in (".jpg", "-thumb.jpg") + ((".mp4",) if p["video"] else ()):
             shutil.copy(pieces_dir / f"{p['id']}{suffix}", out / "img" / f"{p['id']}{suffix}")
-    extra = root / "site"
     if extra.is_dir():
         shutil.copytree(extra, out, dirs_exist_ok=True)
 

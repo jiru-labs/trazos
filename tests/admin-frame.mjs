@@ -2,7 +2,9 @@
 // the machine). SITE_DIR: a copy of example/ with `admin = "test/content"` and
 // `admin_committer = "Test <t@example.invalid>"` in trazos.toml, and pieces/2021-001.jpg (+ -thumb)
 // replaced by a 1600x1200 grey image with a red 200 px square in the top-left corner and a blue one
-// in the middle; built with build.py and served at http://127.0.0.1:8766/. Then:
+// in the middle, plus a piece taken off the site: pieces/2022-001.md (`hidden: yes`, title
+// "Hidden boat") with copies of 2021-001's JPEGs; built with build.py and served at
+// http://127.0.0.1:8766/. Then:
 //   PLAYWRIGHT=/path/to/node_modules/playwright/index.mjs node tests/admin-frame.mjs SITE_DIR OUT_DIR
 // and check the saved JPEGs in OUT_DIR: no red at zoom 2 centred, red back after the corner drag.
 const { chromium } = await import(process.env.PLAYWRIGHT || 'playwright');
@@ -37,10 +39,11 @@ await p.route('https://api.github.com/**', async (r) => {
       if ((r.request().headers()['accept'] || '').includes('raw')) return r.fulfill({ status: 200, body: blobs.get(sha), contentType: 'application/octet-stream' });
       return json({ sha, content: blobs.get(sha).toString('base64') });
     }
-    if (m === 'PUT') { files.set(fp, put(Buffer.from(body.content, 'base64'))); head = 'c' + (++n); commits.set(head, { tree: snap(files), message: body.message }); return json({ content: { sha: files.get(fp) } }); }
+    if (m === 'PUT') { files.set(fp, put(Buffer.from(body.content, 'base64'))); head = 'c' + (++n); commits.set(head, { tree: snap(files), message: body.message, committer: body.committer }); return json({ content: { sha: files.get(fp) } }); }
     if (m === 'DELETE') { files.delete(fp); head = 'c' + (++n); commits.set(head, { tree: snap(files), message: body.message }); return json({}); }
   }
   if (path === '/git/ref/heads/main') return json({ object: { sha: head } });
+  if (path === '/git/trees/main' && m === 'GET') return json({ tree: [...files.keys()].map((fp) => ({ path: fp, type: 'blob' })) });
   if (path.startsWith('/git/commits/') && m === 'GET') return json({ tree: { sha: commits.get(path.slice(13)).tree } });
   if (path === '/git/blobs') return json({ sha: put(Buffer.from(body.content, 'base64')) });
   if (path === '/git/trees' && m === 'POST') {
@@ -61,6 +64,10 @@ const saved = async (before) => { for (let i = 0; i < 100 && commitsN() === befo
 const shaOf = (fp) => files.get(fp);
 const save = (fp, label) => { const s = shaOf(fp); if (!s) return null; mkdirSync(outDir, { recursive: true }); const f = `${outDir}/${label || n}-${fp.replace(/\//g, '_')}`; writeFileSync(f, blobs.get(s)); return f; };
 const orig = { jpg: shaOf(`pieces/${ID}.jpg`), thumb: shaOf(`pieces/${ID}-thumb.jpg`) };
+
+// data.json is public: only what the pages show (no sidecar as written, no month, no committer)
+const pub = await (await fetch('http://127.0.0.1:8766/admin/data.json')).text();
+ok(!/"(base|month|committer|story)"/.test(pub) && !pub.includes('example.invalid'), 'public data.json has no sidecar, month or committer');
 
 await p.goto(`http://127.0.0.1:8766/admin/#/piece/${ID}`);
 await p.waitForFunction(() => (document.querySelector('canvas.frame-view')?.width || 300) !== 300);
@@ -95,6 +102,9 @@ await p.$eval('form', (f) => f.requestSubmit());
 await p.waitForSelector('text=Saved.');
 const ed2 = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
 ok(ed2.title === 'Framed' && ed2.frame?.zoom === 2, 'saving the text form keeps the frame');
+ok(commits.get(head).committer?.email === 't@example.invalid', 'a text save (contents API) uses admin_committer');
+ok(await p.locator('text=(from the file: Moon over the sea)').count() === 1, 'the sidecar as written is read from the repo for the hint');
+ok(await p.$eval('input[name=title]', (i) => i.value) === 'Framed', 'the form shows the edit');
 
 // zoom back out from the master: whole picture again but turned
 await p.$eval('input[type=range]', (z) => { z.value = '1'; z.dispatchEvent(new Event('input')); });
@@ -158,6 +168,27 @@ const ed7 = JSON.parse(blobs.get(shaOf(`edits/${ID}.json`)));
 ok(ed7.frame && Math.abs(ed7.frame.x - 0.5) < 0.05 && Math.abs(ed7.frame.y - 0.5) < 0.05
   && Math.abs((ed7.frame.w ?? 1 / ed7.frame.zoom) - 0.5) < 0.06,
   `dragging inside at zoom=1 draws a new crop box ${JSON.stringify(ed7.frame)}`);
+
+// the list: newest year first, in the timeline's order; the piece off the site read from the repo
+await p.goto('http://127.0.0.1:8766/admin/#/');
+await p.waitForSelector('main section h2:text-is("Off the site")');
+const lists = await p.$$eval('main section', (ss) => ss.map((s) => [s.querySelector('h2').textContent, [...s.querySelectorAll('.card span')].map((x) => x.firstChild.textContent)]));
+ok(JSON.stringify(lists) === JSON.stringify([['2024', ['Untitled']], ['2021', ['Moon over the sea']], ['2019', ['The sun is melting']], ['Off the site', ['Hidden boat']]]),
+  `list in timeline order, removed piece listed ${JSON.stringify(lists)}`);
+await p.click('text=Hidden boat');
+await p.waitForSelector('input[name=title]');
+ok(await p.$eval('input[name=hidden]', (i) => i.checked) && await p.$eval('input[name=title]', (i) => i.value) === 'Hidden boat', 'a removed piece opens from the repo');
+
+// settings: a save commits with the committer and keeps the pieces' techniques on the list
+await p.goto('http://127.0.0.1:8766/admin/#/settings');
+await p.waitForSelector('textarea[name=techniques]');
+await p.fill('textarea[name=techniques]', 'crayons, glitter');
+await p.$eval('form', (f) => f.requestSubmit());
+await p.waitForSelector('text=Saved.');
+ok(commits.get(head).committer?.email === 't@example.invalid' && /techniques = \["crayons","glitter"\]/.test(blobs.get(shaOf('trazos.toml')).toString()),
+  'settings save commits trazos.toml with admin_committer');
+const techs = await p.evaluate(() => data.techniques);
+ok(['crayons', 'glitter', 'finger paint', 'markers'].every((x) => techs.includes(x)), `technique list keeps the pieces' own ${JSON.stringify(techs)}`);
 
 console.log(failures ? `${failures} FAIL` : 'ALL PASS');
 await b.close();

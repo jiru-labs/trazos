@@ -98,7 +98,15 @@ def month_of(value):
 def load(path):
     im = Image.open(path)
     im = ImageOps.exif_transpose(im)  # upright, then the EXIF is dropped with the object
-    return im.convert("RGB")
+    return pixels(im)
+
+
+def pixels(im):
+    """Only the picture: convert() keeps im.info, and saving a JPEG writes its "comment" back (a
+    JPEG's COM, a PNG's text) as a COM segment. No colour profile is kept either."""
+    im = im.convert("RGB")
+    im.info = {}
+    return im
 
 
 def find_paper(im):
@@ -194,7 +202,7 @@ def poster(path):
             subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", at, "-i", str(path),
                             "-frames:v", "1", str(out)], check=False)
             if out.exists() and out.stat().st_size:
-                return Image.open(out).convert("RGB")
+                return pixels(Image.open(out))
     raise RuntimeError(f"{path.name}: could not read a frame")
 
 
@@ -343,7 +351,9 @@ def main():
     ap.add_argument("--preview", type=Path)
     a = ap.parse_args()
     files = sources(a.source)
-    skipped_videos = set()  # names skipped for a missing tool: kept on the site, never removed
+    # Names skipped for a missing tool or because the file cannot be read (cut short, an `año:` that
+    # is not a year): what they were is kept on the site, never removed, and the rest goes on.
+    skipped_videos = set()
     if not HEIF:
         for p in [p for p in files if p.suffix.lower() in (".heic", ".heif")]:
             print(f"ingest: {p.name}: skipped, pillow-heif is not installed", file=sys.stderr)
@@ -363,9 +373,13 @@ def main():
     if a.preview:
         a.preview.mkdir(parents=True, exist_ok=True)
         for p in files:
-            im, cropped = (poster(p), False) if is_video(p) else process(p, not a.no_crop)
-            im.thumbnail((900, 900))
-            im.save(a.preview / f"{p.stem}.jpg", "JPEG", quality=80)
+            try:
+                im, cropped = (poster(p), False) if is_video(p) else process(p, not a.no_crop)
+                im.thumbnail((900, 900))
+                im.save(a.preview / f"{p.stem}.jpg", "JPEG", quality=80)
+            except Exception as err:
+                print(f"ingest: {p.name}: skipped, {err}", file=sys.stderr)
+                continue
             print(f"{'crop' if cropped else 'full'}  {p.name}")
         return
 
@@ -378,18 +392,28 @@ def main():
     # state: {hash: {"id": ..., "sig": "<name>|<size>|<mtime>|<txt mtime>", "sort": "<date>"}}
     seen, added, updated = set(), [], []
     entries = []
+    def skip(p, err):
+        print(f"ingest: {p.name}: skipped, {err}", file=sys.stderr)
+        skipped_videos.add(p.name)
+
     for p in files:
-        st = p.stat()
-        txt = p.with_suffix(".txt")
-        sig = f"{p.name}|{st.st_size}|{int(st.st_mtime)}|{int(txt.stat().st_mtime) if txt.exists() else 0}"
-        known = next((h for h, v in state.items() if v.get("sig", "").split("|")[1:3] == sig.split("|")[1:3]
-                      and v.get("name") == p.name), None)
-        h = known or sha(p)
+        try:
+            st = p.stat()
+            txt = p.with_suffix(".txt")
+            sig = f"{p.name}|{st.st_size}|{int(st.st_mtime)}|{int(txt.stat().st_mtime) if txt.exists() else 0}"
+            known = next((h for h, v in state.items() if v.get("sig", "").split("|")[1:3] == sig.split("|")[1:3]
+                          and v.get("name") == p.name), None)
+            h = known or sha(p)
+            name_date, title = parse_name(p)
+            fields, story = read_txt(p)
+            if fields.get("year") and not re.fullmatch(r"[0-9]{4}", fields["year"]):
+                raise ValueError(f"año {fields['year']!r} is not a year like 2025")
+            exif = None if fields.get("year") or name_date else (video_date(p) if is_video(p) else photo_date(p))
+            date = fields.get("year") or name_date or exif or dt.date.fromtimestamp(st.st_mtime).isoformat()
+        except Exception as err:
+            skip(p, err)
+            continue
         seen.add(h)
-        name_date, title = parse_name(p)
-        fields, story = read_txt(p)
-        exif = None if fields.get("year") or name_date else (video_date(p) if is_video(p) else photo_date(p))
-        date = fields.get("year") or name_date or exif or dt.date.fromtimestamp(st.st_mtime).isoformat()
         # Only a date the name or the photo gave can carry a month; the file's mtime cannot.
         trusted = not fields.get("year") and bool(name_date or exif)
         entries.append((h, p, sig, date, title, fields, story, trusted, st.st_mtime))
@@ -436,12 +460,17 @@ def main():
         # Framed in the admin (it keeps the original as <id>-master.jpg): the edit wins, as edits/ do.
         framed = (pieces / f"{pid}-master.jpg").exists()
         if image_missing or (a.reprocess and not framed):
-            if is_video(p):
-                transcode(p, pieces / f"{pid}.mp4")
-                save_web(poster(pieces / f"{pid}.mp4"), pieces, pid)
-            else:
-                im, _ = process(p, not a.no_crop)
-                save_web(im, pieces, pid)
+            try:
+                if is_video(p):
+                    transcode(p, pieces / f"{pid}.mp4")
+                    save_web(poster(pieces / f"{pid}.mp4"), pieces, pid)
+                else:
+                    im, _ = process(p, not a.no_crop)
+                    save_web(im, pieces, pid)
+            except Exception as err:  # its piece, if it had one, stays as it was
+                (pieces / f"{pid}.part.mp4").unlink(missing_ok=True)
+                skip(p, err)
+                continue
         if image_missing or not md_path.exists() or md_path.read_text(encoding="utf-8") != md:
             md_path.write_text(md, encoding="utf-8")
             (added if not prev else updated).append(pid)
@@ -450,7 +479,7 @@ def main():
         state[h] = {"id": pid, "sig": sig, "name": p.name}
 
     removed = []
-    # A file skipped for want of a tool is still in the archive: keep it on the site.
+    # A skipped file is still in the archive: keep it on the site.
     for h in [h for h in state if h not in seen and state[h].get("name") not in skipped_videos]:
         pid = state.pop(h)["id"]
         for f in (f"{pid}.md", f"{pid}.jpg", f"{pid}-thumb.jpg", f"{pid}.mp4", f"{pid}-master.jpg",

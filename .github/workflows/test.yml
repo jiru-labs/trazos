@@ -1,0 +1,19 @@
+# Runs the tests on every push to main and every pull request: build.py with the standard
+# library, tools/ingest.py with tools/requirements.txt, and ffmpeg for the video tests.
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
+      - run: .venv/bin/python -m unittest discover -s tests

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for build.py frame validation (including optional w/h free crop)."""
+"""Tests for build.py: frame validation, what the public build may contain, and its pages."""
 import json
+import re
+import struct
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build.py"
 EXAMPLE = ROOT / "example"
+sys.path.insert(0, str(ROOT))
 
 
 class FrameValidationTests(unittest.TestCase):
@@ -52,6 +55,282 @@ class FrameValidationTests(unittest.TestCase):
         )
         r = self.build_site()
         self.assertNotEqual(r.returncode, 0)
+
+
+def box(kind, payload):
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+
+def mp4(mvhd_time=0, mdhd_time=0, udta=None, top=b""):
+    """A minimal MP4 (atoms only, no playable media): what build.py's video check reads."""
+    mvhd = box(b"mvhd", b"\0\0\0\0" + struct.pack(">II", mvhd_time, mvhd_time) + bytes(92))
+    mdhd = box(b"mdhd", b"\0\0\0\0" + struct.pack(">II", mdhd_time, mdhd_time) + bytes(12))
+    trak = box(b"trak", box(b"tkhd", bytes(84)) + box(b"mdia", mdhd + box(b"hdlr", bytes(25))))
+    if udta is None:  # what ffmpeg writes with -map_metadata -1: a handler and an empty item list
+        udta = box(b"meta", box(b"hdlr", bytes(25)) + box(b"ilst", b""))
+    return box(b"ftyp", b"isom\0\0\x02\0isomiso2") + box(b"moov", mvhd + trak + box(b"udta", udta)) + top + box(b"mdat", bytes(64))
+
+
+def jpeg_with(data, marker, payload, where="start"):
+    """A clean JPEG with one more segment: right after SOI, or just before EOI (after the scan)."""
+    seg = bytes((0xFF, marker)) + struct.pack(">H", len(payload) + 2) + payload
+    if where == "start":
+        return data[:2] + seg + data[2:]
+    return data[:-2] + seg + data[-2:]
+
+
+class Site(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.site = Path(self.tmp.name) / "site"
+        shutil.copytree(EXAMPLE, self.site)
+        (self.site / "edits").mkdir(exist_ok=True)
+        self.pub = self.site / "public"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build_site(self):
+        return subprocess.run([sys.executable, "-B", str(BUILD), str(self.site)], capture_output=True, text=True)
+
+    def toml(self, extra):
+        p = self.site / "trazos.toml"
+        p.write_text(p.read_text(encoding="utf-8") + extra, encoding="utf-8")
+
+    def assert_fails(self, r, name):
+        self.assertNotEqual(r.returncode, 0, f"build should fail on {name}")
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn(name, r.stderr)
+
+
+class AdminDataTests(Site):
+    """public/admin/data.json is public: only what the site already shows."""
+
+    def test_edited_text_and_month_and_committer_are_not_published(self):
+        self.toml('admin = "test/content"\nadmin_committer = "Test Person <t@example.invalid>"\n')
+        md = self.site / "pieces" / "2021-001.md"
+        md.write_text(md.read_text(encoding="utf-8").replace("year: 2021\n", "year: 2021\nmonth: 7\n"), encoding="utf-8")
+        (self.site / "edits" / "2021-001.json").write_text(
+            json.dumps({"title": "Luna", "story": "Otra historia."}), encoding="utf-8")
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for old in (b"Moon over the sea", b"The moon goes to sleep", b"t@example.invalid", b"Test Person"):
+            hits = [str(f.relative_to(self.pub)) for f in self.pub.rglob("*") if f.is_file() and old in f.read_bytes()]
+            self.assertEqual(hits, [], f"{old!r} published in {hits}")
+        data = json.loads((self.pub / "admin" / "data.json").read_text(encoding="utf-8"))
+        keys = set()
+        walk = lambda x: [keys.update(x), [walk(v) for v in x.values()]] if isinstance(x, dict) else (
+            [walk(v) for v in x] if isinstance(x, list) else None)
+        walk(data)
+        for k in ("month", "base", "committer", "story"):
+            self.assertNotIn(k, keys)
+        self.assertEqual([p["id"] for p in data["pieces"]], ["2024-001", "2021-001", "2019-001"], "timeline order")
+
+
+class JpegMetadataTests(Site):
+    """Only an APP0 JFIF header and an APP2 ICC profile may travel with a published JPEG."""
+    BAD = {
+        "APP1 Exif": (0xE1, b"Exif\0\0MM\0*"),
+        "APP1 XMP": (0xE1, b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>"),
+        "APP1 XMP extension": (0xE1, b"http://ns.adobe.com/xmp/extension/\0Colegio"),
+        "APP13 IPTC": (0xED, b"Photoshop 3.0\x008BIM\x04\x04\0\0\0\0\0\x0b\x1c\x02\x5a\0\x06Madrid"),
+        "COM": (0xFE, b"Colegio San X"),
+        "APP12": (0xEC, b"Ducky\0\x01"),
+        "APP14": (0xEE, b"Adobe\0d\0\0\0\0\x01"),
+        "APP15": (0xEF, b"anything"),
+        "APP3": (0xE3, b"Meta\0"),
+        "APP2 not ICC": (0xE2, b"MPF\0II*\0"),
+        "APP0 not JFIF": (0xE0, b"JFXX\0\x10"),
+        "APP0 JFIF with a thumbnail": (0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\x02\x02" + bytes(12)),
+    }
+
+    def put(self, rel, data):
+        p = self.site / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    def test_each_segment_type_fails_the_build(self):
+        clean = (EXAMPLE / "pieces" / "2021-001.jpg").read_bytes()
+        for name, (marker, payload) in self.BAD.items():
+            with self.subTest(name):
+                self.put("pieces/2021-001.jpg", jpeg_with(clean, marker, payload))
+                self.assert_fails(self.build_site(), "2021-001.jpg")
+
+    def test_segment_after_the_scan_and_trailing_data_fail(self):
+        clean = (EXAMPLE / "pieces" / "2021-001-thumb.jpg").read_bytes()
+        self.put("pieces/2021-001-thumb.jpg", jpeg_with(clean, 0xFE, b"Colegio San X", where="end"))
+        self.assert_fails(self.build_site(), "2021-001-thumb.jpg")
+        self.put("pieces/2021-001-thumb.jpg", clean + b"Colegio San X")
+        self.assert_fails(self.build_site(), "2021-001-thumb.jpg")
+
+    def test_site_jpegs_are_checked(self):
+        clean = (EXAMPLE / "pieces" / "2021-001.jpg").read_bytes()
+        for rel in ("site/share.jpg", "site/img/x.JPEG"):
+            with self.subTest(rel):
+                self.put(rel, jpeg_with(clean, 0xFE, b"Colegio San X"))
+                self.assert_fails(self.build_site(), Path(rel).name)
+                (self.site / rel).unlink()
+
+    def test_jfif_and_icc_pass(self):
+        clean = (EXAMPLE / "pieces" / "2021-001.jpg").read_bytes()
+        data = jpeg_with(jpeg_with(clean, 0xE2, b"ICC_PROFILE\0\x01\x01" + bytes(128)), 0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0")
+        self.put("pieces/2021-001.jpg", data)
+        self.put("site/share.jpg", data)
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class VideoMetadataTests(Site):
+    def video(self, data):
+        md = self.site / "pieces" / "2021-001.md"
+        md.write_text(md.read_text(encoding="utf-8").replace("favourite: no\n", "favourite: no\nvideo: yes\n"), encoding="utf-8")
+        (self.site / "pieces" / "2021-001.mp4").write_bytes(data)
+        return self.build_site()
+
+    def test_clean_video_builds(self):
+        r = self.video(mp4())
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_dates_and_tags_fail(self):
+        item = lambda kind, text: box(kind, box(b"data", b"\0\0\0\x01\0\0\0\0" + text))
+        cases = {
+            "mvhd creation_time": mp4(mvhd_time=3765780000),
+            "mdhd creation_time": mp4(mdhd_time=3765780000),
+            "\xa9day": mp4(udta=box(b"meta", box(b"hdlr", bytes(25)) + box(b"ilst", item(b"\xa9day", b"2023-05-01")))),
+            "\xa9nam": mp4(udta=box(b"meta", box(b"hdlr", bytes(25)) + box(b"ilst", item(b"\xa9nam", b"Colegio")))),
+            "\xa9cmt": mp4(udta=box(b"meta", box(b"hdlr", bytes(25)) + box(b"ilst", item(b"\xa9cmt", b"hola")))),
+            "quicktime creationdate": mp4(udta=box(b"meta", box(b"hdlr", bytes(25)) + box(
+                b"keys", b"\0\0\0\0\0\0\0\x01" + box(b"mdta", b"com.apple.quicktime.creationdate")))),
+            "udta text atom": mp4(udta=box(b"\xa9nam", b"\0\x07\0\0Colegio")),
+            "XMP uuid": mp4(top=box(b"uuid", bytes.fromhex("be7acfcb97a942e89c71999491e3afac") + b"<x:xmpmeta/>")),
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.assert_fails(self.video(data), "2021-001.mp4")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_camera_video_fails(self):
+        out = Path(self.tmp.name) / "raw.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=5",
+                        "-t", "1", "-metadata", "creation_time=2023-05-01T10:00:00Z", "-metadata", "title=Colegio San X",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)], check=True)
+        self.assert_fails(self.video(out.read_bytes()), "2021-001.mp4")
+
+
+class BadInputTests(Site):
+    """A broken file is named, not answered with a traceback."""
+
+    def test_edits_not_json(self):
+        (self.site / "edits" / "2021-001.json").write_text('{"title": "Luna",}', encoding="utf-8")
+        self.assert_fails(self.build_site(), "2021-001.json")
+
+    def test_edits_not_an_object(self):
+        (self.site / "edits" / "2021-001.json").write_text('["Luna"]', encoding="utf-8")
+        self.assert_fails(self.build_site(), "2021-001.json")
+
+    def test_year_not_a_number(self):
+        md = self.site / "pieces" / "2021-001.md"
+        md.write_text(md.read_text(encoding="utf-8").replace("year: 2021", "year: dos mil"), encoding="utf-8")
+        self.assert_fails(self.build_site(), "2021-001.md")
+
+    def test_year_from_edits_names_the_edit(self):
+        (self.site / "edits" / "2021-001.json").write_text('{"year": "20x1"}', encoding="utf-8")
+        self.assert_fails(self.build_site(), "2021-001.json")
+
+
+class TagSlugTests(Site):
+    def tag(self, pid, tags):
+        md = self.site / "pieces" / f"{pid}.md"
+        md.write_text(re.sub(r"(?m)^tags:.*$", f"tags: {tags}", md.read_text(encoding="utf-8")), encoding="utf-8")
+
+    def test_colliding_and_empty_slugs(self):
+        self.tag("2019-001", "gato azul, sun")
+        self.tag("2021-001", "gato-azul, moon, night")
+        self.tag("2024-001", "!!, shapes")
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tag = self.pub / "tag"
+        self.assertFalse((tag / ".html").exists(), "an empty slug wrote tag/.html")
+        pages = {f.name: f.read_text(encoding="utf-8") for f in tag.glob("*.html")}
+        # Unchanged addresses for tags that collide with nothing.
+        for name in ("sun.html", "moon.html", "night.html", "shapes.html"):
+            self.assertIn(name, pages)
+        # The tag written exactly as its slug keeps the address; the other gets a suffix.
+        self.assertIn("2021-001", pages["gato-azul.html"])
+        self.assertNotIn("2019-001", pages["gato-azul.html"])
+        self.assertIn("2019-001", pages["gato-azul-2.html"])
+        self.assertIn("<h1>!!</h1>", pages["tag.html"])
+        piece = (self.pub / "piece" / "2019-001.html").read_text(encoding="utf-8")
+        self.assertIn('href="../tag/gato-azul-2.html"', piece)
+        self.assertEqual(len(pages), 7)
+
+
+class RobotsTests(Site):
+    def test_unprotected_site_still_refuses_ai_training(self):
+        self.toml("")
+        p = self.site / "trazos.toml"
+        p.write_text(p.read_text(encoding="utf-8").replace("protect = true", "protect = false"), encoding="utf-8")
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        robots = (self.pub / "robots.txt").read_text()
+        for bot in ("GPTBot", "ClaudeBot", "CCBot", "Google-Extended", "Applebot-Extended"):
+            self.assertIn(f"User-agent: {bot}\nDisallow: /\n", robots)
+        for bot in ("Googlebot", "bingbot"):
+            self.assertNotIn(f"User-agent: {bot}\n", robots, "search engines may index an unprotected site")
+        self.assertTrue(robots.endswith("User-agent: *\nAllow: /\n"))
+        self.assertFalse((self.pub / "ai.txt").exists())
+
+    def test_protected_robots_unchanged(self):
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        robots = (self.pub / "robots.txt").read_text()
+        self.assertIn("User-agent: Googlebot\nDisallow: /\n", robots)
+        self.assertTrue(robots.endswith("User-agent: *\nDisallow: /\n"))
+        self.assertEqual(robots.count("Disallow: /\n"), 34)
+
+
+class AccessibilityTests(Site):
+    def test_pages(self):
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        home = (self.pub / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(home, r"<h1[ >]")
+        self.assertNotRegex(home, r'<img [^>]*alt="[^"]', "a grid image repeats its caption")
+        piece = (self.pub / "piece" / "2021-001.html").read_text(encoding="utf-8")
+        size = __import__("build").jpeg_size(EXAMPLE / "pieces" / "2021-001.jpg")
+        self.assertIn(f'width="{size[0]}" height="{size[1]}"', piece)
+        self.assertNotIn('lang="en"', piece.split("<body>")[1], "same language as the page: no lang needed")
+        # The Spanish pages show titles and stories as written, in English.
+        es = (self.pub / "es" / "piece" / "2021-001.html").read_text(encoding="utf-8")
+        self.assertRegex(es, r'<h1 lang="en">Moon over the sea')
+        self.assertIn('<p lang="en">The moon goes to sleep in the water.</p>', es)
+        self.assertRegex((self.pub / "es" / "index.html").read_text(encoding="utf-8"), r'<span lang="en">Moon over the sea</span>')
+        untitled = (self.pub / "es" / "piece" / "2024-001.html").read_text(encoding="utf-8")
+        self.assertIn("<h1>Sin título</h1>", untitled)
+
+    def test_video_respects_reduced_motion(self):
+        md = self.site / "pieces" / "2021-001.md"
+        md.write_text(md.read_text(encoding="utf-8").replace("favourite: no\n", "favourite: no\nvideo: yes\n"), encoding="utf-8")
+        (self.site / "pieces" / "2021-001.mp4").write_bytes(mp4())
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        piece = (self.pub / "piece" / "2021-001.html").read_text(encoding="utf-8")
+        videos = re.findall(r"<video [^>]*>", piece)
+        self.assertEqual(len(videos), 2)
+        still = [v for v in videos if "autoplay" not in v]
+        self.assertEqual(len(still), 1, "a copy that does not move on its own")
+        self.assertNotIn("loop", still[0])
+        css = (self.pub / "style.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"prefers-reduced-motion: reduce\)\s*\{[^}]*video")
+
+
+class ExamplePinTests(unittest.TestCase):
+    def test_example_workflow_pins_the_readme_release(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        pins = set(re.findall(r"site\.yml@(v\d+\.\d+\.\d+)", readme)) | set(re.findall(r"trazos_ref: (v\d+\.\d+\.\d+)", readme))
+        self.assertEqual(len(pins), 1, pins)
+        example = (EXAMPLE / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"ref: (v\S+)", example), list(pins))
 
 
 if __name__ == "__main__":

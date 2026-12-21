@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Tests for tools/ingest.py ordering and sidecar stability."""
+"""Tests for tools/ingest.py: ordering, sidecar stability, clean output and bad files."""
 import datetime as dt
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 ROOT = Path(__file__).resolve().parent.parent
 INGEST = ROOT / "tools" / "ingest.py"
@@ -162,6 +163,98 @@ class IngestOrderTests(unittest.TestCase):
         meta = read_meta(self.content / "pieces" / f"{res['added'][0]}.md")
         self.assertEqual(meta["year"], "2025")
         self.assertNotIn("month", meta)
+
+
+class IngestCleanTests(unittest.TestCase):
+    """Nothing but pixels leaves ingest, and one bad file does not stop the others."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.src, self.content, self.state = self.base / "src", self.base / "content", self.base / "state.json"
+        self.src.mkdir()
+        self.content.mkdir()
+        (self.content / "trazos.toml").write_text('artist = "Ada"\nlang = "es"\n', encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ingest(self):
+        return subprocess.run([sys.executable, "-B", str(INGEST), str(self.src), str(self.content),
+                               "--state", str(self.state), "--no-crop"], capture_output=True, text=True)
+
+    def build(self):
+        return subprocess.run([sys.executable, "-B", str(BUILD), str(self.content)], capture_output=True, text=True)
+
+    def outputs(self):
+        return sorted((self.content / "pieces").glob("*.jpg"))
+
+    def assert_clean(self):
+        files = self.outputs()
+        self.assertEqual(len(files), 2)
+        for f in files:
+            data = f.read_bytes()
+            self.assertNotIn(b"\xff\xfe", data[:data.find(b"\xff\xda")], f"{f.name} has a COM segment")
+            self.assertNotIn(b"Colegio", data)
+        r = self.build()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_jpeg_comment_is_dropped(self):
+        Image.new("RGB", (120, 90), (200, 30, 30)).save(self.src / "2025-03 - casa.jpg", "JPEG", comment=b"Colegio San X")
+        self.assertEqual(self.ingest().returncode, 0)
+        self.assert_clean()
+
+    def test_png_text_is_dropped(self):
+        info = PngImagePlugin.PngInfo()
+        info.add_text("comment", "Colegio San X")
+        info.add_text("Author", "Colegio San X")
+        Image.new("RGB", (120, 90), (30, 30, 200)).save(self.src / "2025-03 - mar.png", "PNG", pnginfo=info)
+        self.assertEqual(self.ingest().returncode, 0)
+        self.assert_clean()
+
+    def test_bad_files_are_skipped(self):
+        make_photo(self.src / "2025-05 - bueno.jpg", (10, 200, 10), dt.datetime(2025, 5, 1, 12, 0))
+        make_photo(self.src / "2025-05 - roto.jpg", (200, 10, 10), dt.datetime(2025, 5, 2, 12, 0))
+        roto = self.src / "2025-05 - roto.jpg"
+        roto.write_bytes(roto.read_bytes()[:400])
+        make_photo(self.src / "mil.jpg", (10, 10, 200), dt.datetime(2025, 5, 3, 12, 0))
+        (self.src / "mil.txt").write_text("año: dos mil\n", encoding="utf-8")
+        r = self.ingest()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(res["added"]), 1)
+        self.assertIn("roto.jpg", r.stderr)
+        self.assertIn("mil.jpg", r.stderr)
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual([v["name"] for v in state.values()], ["2025-05 - bueno.jpg"])
+
+    def test_a_file_that_breaks_keeps_its_piece(self):
+        make_photo(self.src / "2025-05 - bueno.jpg", (10, 200, 10), dt.datetime(2025, 5, 1, 12, 0))
+        make_photo(self.src / "2025-05 - luego.jpg", (200, 10, 10), dt.datetime(2025, 5, 2, 12, 0))
+        first = json.loads(self.ingest().stdout.strip().splitlines()[-1])
+        self.assertEqual(len(first["added"]), 2)
+        luego = self.src / "2025-05 - luego.jpg"
+        luego.write_bytes(luego.read_bytes()[:400])
+        r = self.ingest()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["removed"], [])
+        for pid in first["added"]:
+            self.assertTrue((self.content / "pieces" / f"{pid}.md").exists())
+            self.assertTrue((self.content / "pieces" / f"{pid}.jpg").exists())
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+    def test_camera_video_comes_out_clean(self):
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=5",
+                        "-t", "2", "-metadata", "creation_time=2023-05-01T10:00:00Z", "-metadata", "title=Colegio San X",
+                        "-metadata", "comment=Colegio", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(self.src / "2025-05 - baile.mp4")], check=True)
+        r = self.ingest()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.build()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (mp4,) = (self.content / "pieces").glob("*.mp4")
+        self.assertNotIn(b"Colegio", mp4.read_bytes())
 
 
 if __name__ == "__main__":

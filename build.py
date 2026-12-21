@@ -16,6 +16,7 @@ CONTENT_DIR holds:
 
 Output goes to CONTENT_DIR/public. Standard library only (Python 3.11+).
 """
+import base64
 import hashlib
 import html
 import json
@@ -23,9 +24,11 @@ import re
 import shutil
 import sys
 import tomllib
+import urllib.parse
 import zlib
 import math
 import struct
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parent
@@ -223,13 +226,17 @@ def video_has_metadata(path):
 
 
 def has_metadata(img):
-    """What a JPEG carries besides its picture ("" for nothing). A built site must never leak it.
+    """What a JPEG carries besides its picture ("" for nothing). A built site must never leak it."""
+    return jpeg_metadata(img.read_bytes(), img.name)
+
+
+def jpeg_metadata(data, name):
+    """has_metadata on a JPEG's bytes.
     Only an APP0 JFIF header (with no thumbnail) and an APP2 ICC colour profile may stay; EXIF and XMP (APP1), IPTC
     (APP13), comments (COM), any other APPn, and bytes after the end of the image may not, in
     front of the picture or between its scans."""
-    data = img.read_bytes()
     if data[:2] != b"\xff\xd8":
-        fail(f"{img.name}: not a JPEG")
+        fail(f"{name}: not a JPEG")
     names = {0xE1: "EXIF or XMP (APP1)", 0xED: "IPTC (APP13)", 0xFE: "a comment (COM)"}
     i, n = 2, len(data)
     while i + 2 <= n:
@@ -275,11 +282,10 @@ PNG_CHUNKS = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"cHRM", b"gAMA", b"i
               b"cICP", b"mDCV", b"cLLI", b"bKGD", b"hIST", b"pHYs", b"acTL", b"fcTL", b"fdAT"}
 
 
-def png_metadata(img):
+def png_metadata(data, name):
     """What a PNG carries besides its picture ("" for nothing), like has_metadata for a JPEG."""
-    data = img.read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        fail(f"{img.name}: not a PNG")
+        fail(f"{name}: not a PNG")
     i = 8
     while i + 8 <= len(data):
         length, kind = int.from_bytes(data[i:i + 4], "big"), data[i + 4:i + 8]
@@ -289,6 +295,222 @@ def png_metadata(img):
         if kind == b"IEND":
             return "data after the end of the image" if data[i:].strip(b"\0") else ""
     return "an image cut short (no IEND)"
+
+
+def ico_metadata(data, name):
+    """An .ico holds PNG or BMP images: each PNG passes png_metadata; a BMP may be a plain 40-byte-header
+    bitmap only (the V5 header can name a colour profile file), with nothing after its pixels and
+    mask; and no byte of the file may sit outside an image."""
+    if len(data) < 6 or data[:4] not in (b"\0\0\1\0", b"\0\0\2\0") or not data[4] | data[5]:
+        fail(f"{name}: not an ICO")
+    n = int.from_bytes(data[4:6], "little")
+    if 6 + 16 * n > len(data):
+        return "a list of images cut short"
+    spans = []
+    for k in range(n):
+        size, off = struct.unpack("<II", data[6 + 16 * k + 8:6 + 16 * k + 16])
+        img = data[off:off + size]
+        if off < 6 + 16 * n or off + size > len(data):
+            return f"image {k + 1} outside the file"
+        if img[:8] == b"\x89PNG\r\n\x1a\n":
+            found = png_metadata(img, f"{name} (image {k + 1})")
+        elif img[:4] == b"\x28\0\0\0" and len(img) >= 40:
+            w, h, _, bpp, comp, _, _, _, colours = struct.unpack("<iiHHIIiiI", img[4:36])
+            w, h = abs(w), abs(h) // 2  # the height counts the pixels and the mask
+            colours = colours or (1 << bpp if bpp <= 8 else 0)
+            need = 40 + (12 if comp == 3 else 0) + 4 * colours + ((w * bpp + 31) // 32 + (w + 31) // 32) * 4 * h
+            found = f"a BMP compressed with method {comp}" if comp not in (0, 3) else (
+                "bytes after the picture" if img[need:].strip(b"\0") else "")
+        else:
+            found = "neither a PNG nor a plain BMP"
+        if found:
+            return f"image {k + 1}: {found}"
+        spans.append((off, off + size))
+    pos = 6 + 16 * n
+    for a, b in sorted(spans):
+        if data[pos:a].strip(b"\0"):
+            return f"bytes outside any image at {pos}"
+        pos = max(pos, b)
+    return "data after the last image" if data[pos:].strip(b"\0") else ""
+
+
+def gif_metadata(data, name):
+    """What a GIF carries besides its picture ("" for nothing). Only images, graphic-control blocks
+    (frame timing) and the NETSCAPE2.0 loop count may stay; comments, plain text and every other
+    application extension (XMP, ICC...) may not."""
+    if data[:6] not in (b"GIF87a", b"GIF89a") or len(data) < 13:
+        fail(f"{name}: not a GIF")
+    table = lambda flags: 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+
+    def blocks(i):
+        """The sub-blocks from i, up to their empty terminator: (their bytes, where they end)."""
+        out = []
+        while i < len(data) and data[i]:
+            out.append(data[i + 1:i + 1 + data[i]])
+            i += 1 + data[i]
+        return out, i + 1
+
+    i = 13 + table(data[10])
+    while i < len(data):
+        if data[i] == 0x3B:  # trailer
+            return "data after the end of the image" if data[i + 1:].strip(b"\0") else ""
+        if data[i] == 0x2C:  # an image: descriptor, local colour table, LZW code size, the data
+            if i + 10 > len(data):
+                break
+            _, i = blocks(i + 11 + table(data[i + 9]))
+        elif data[i] == 0x21 and i + 1 < len(data):
+            label = data[i + 1]
+            subs, end = blocks(i + 2)
+            if label == 0xF9 and [len(s) for s in subs] == [4]:
+                pass
+            elif label == 0xFF and subs[:1] == [b"NETSCAPE2.0"]:
+                if any(len(s) != 3 or s[0] != 1 for s in subs[1:]):
+                    return "a NETSCAPE2.0 block carrying more than a loop count"
+            elif label == 0xFF:
+                return f"an application extension ({(subs or [b''])[0].decode('latin-1')!r})"
+            else:
+                return {0xFE: "a comment", 0x01: "a plain text extension", 0xF9: "a malformed graphic control block"}.get(
+                    label, f"an extension 0x{label:02x}")
+            i = end
+        else:
+            return f"bytes outside any block at {i}"
+    return "an image cut short (no trailer)"
+
+
+# The WebP chunks that are the picture: lossy and lossless data, alpha, animation and the colour
+# profile. EXIF, XMP and anything unknown may not stay; inside an animation frame, only its picture.
+WEBP_CHUNKS = {b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"}
+WEBP_FRAME = {b"VP8 ", b"VP8L", b"ALPH"}
+
+
+def webp_metadata(data, name):
+    """What a WebP carries besides its picture ("" for nothing)."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        fail(f"{name}: not a WebP")
+    end = min(len(data), 8 + int.from_bytes(data[4:8], "little"))
+
+    def chunks(i, end, allowed):
+        while i + 8 <= end:
+            kind, size = data[i:i + 4], int.from_bytes(data[i + 4:i + 8], "little")
+            if kind not in allowed:
+                return f"a {kind.decode('latin-1')!r} chunk" + ("" if allowed is WEBP_CHUNKS else " in a frame")
+            if kind == b"ANMF":
+                found = chunks(i + 24, min(end, i + 8 + size), WEBP_FRAME)
+                if found:
+                    return found
+            i += 8 + size + (size & 1)
+        return "an unreadable chunk" if data[i:end].strip(b"\0") else ""
+    found = chunks(12, end, WEBP_CHUNKS)
+    return found or ("data after the end of the image" if data[end:].strip(b"\0") else "")
+
+
+SVG_NS, XLINK_NS, XML_NS = "http://www.w3.org/2000/svg", "http://www.w3.org/1999/xlink", "http://www.w3.org/XML/1998/namespace"
+# A picture embedded in an SVG as a data: URI is checked like the same file in site/.
+DATA_IMAGES = {"png": png_metadata, "jpeg": jpeg_metadata, "jpg": jpeg_metadata, "gif": gif_metadata,
+               "webp": webp_metadata, "x-icon": ico_metadata, "vnd.microsoft.icon": ico_metadata}
+
+
+def svg_ref(value, name, depth):
+    """Why a reference inside an SVG (an href, a CSS url()) may not be published, or "". Only a
+    fragment of the same file (#id) or an embedded picture (data:image/...) that passes its own check."""
+    value = value.strip()
+    if value.startswith("#"):
+        return ""
+    m = re.match(r"(?is)data:image/([\w.+-]+)((?:;[^,;]*)*?)(;base64)?,(.*)$", value)
+    if not m:
+        return f"a reference to {value[:40]!r}"
+    kind, payload = m.group(1).lower(), m.group(4)
+    try:
+        data = (base64.b64decode(re.sub(r"\s+", "", payload), validate=True) if m.group(3)
+                else urllib.parse.unquote_to_bytes(payload))
+    except ValueError:
+        return f"an embedded image/{kind} that cannot be read"
+    inner = f"{name} (embedded image/{kind})"
+    if kind == "svg+xml":
+        found = svg_metadata(data, inner, depth + 1) if depth < 2 else "SVGs nested too deep"
+    elif kind in DATA_IMAGES:
+        found = DATA_IMAGES[kind](data, inner)
+    else:
+        return f"an embedded image/{kind}, which trazos cannot check"
+    return f"an embedded image/{kind} with {found}" if found else ""
+
+
+def svg_metadata(data, name, depth=0):
+    """What an SVG carries besides its drawing ("" for nothing): metadata, comments, a non-empty
+    <title> or <desc> (they can name someone), scripts and event handlers, references outside the
+    file, <foreignObject>, and anything from another namespace (Inkscape, Sodipodi, Illustrator,
+    RDF...: an editor's file names and settings). A DOCTYPE or ENTITY is refused before parsing,
+    so no entity is ever expanded."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        fail(f"{name}: not a UTF-8 SVG")
+    if re.search(r"<!\s*(DOCTYPE|ENTITY)", text, re.I):
+        return "a DOCTYPE or ENTITY declaration"
+    if "<!--" in text:
+        return "a comment"
+    if re.search(r"<\?(?!xml[\s?])", text):
+        return "a processing instruction"
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as err:
+        fail(f"{name}: not a readable SVG ({err})")
+    if root.tag != f"{{{SVG_NS}}}svg":
+        fail(f"{name}: not an SVG")
+    split = lambda tag: tag[1:].split("}", 1) if tag.startswith("{") else ("", tag)
+    for el in root.iter():
+        ns, tag = split(el.tag)
+        if ns != SVG_NS:
+            return f"a <{tag}> element from {ns or 'no namespace'}"
+        if tag in ("metadata", "script", "foreignObject"):
+            return f"a <{tag}> element"
+        if tag in ("title", "desc") and ((el.text or "").strip() or len(el)):
+            return f"a <{tag}> with text"
+        if tag == "style":
+            css = el.text or ""
+            if "@import" in css:
+                return "a CSS @import"
+            for ref in re.findall(r"url\(\s*['\"]?([^'\")]*)", css):
+                found = svg_ref(ref, name, depth)
+                if found:
+                    return found
+        for key, value in el.attrib.items():
+            ans, attr = split(key)
+            if ans not in ("", XLINK_NS, XML_NS):
+                return f"a {attr!r} attribute from {ans}"
+            if attr.lower().startswith("on"):
+                return f"an event handler ({attr})"
+            refs = [value] if attr == "href" else re.findall(r"url\(\s*['\"]?([^'\")]*)", value)
+            if re.match(r"\s*javascript:", value, re.I):
+                refs.append(value)
+            for ref in refs:
+                found = svg_ref(ref, name, depth)
+                if found:
+                    return found
+    return ""
+
+
+# Every file in site/ is either checked (pictures) or text you can read before publishing it. Any
+# other kind (a font, a PDF, a HEIC...) is refused: trazos cannot tell what it carries.
+SITE_CHECKS = {".jpg": jpeg_metadata, ".jpeg": jpeg_metadata, ".png": png_metadata, ".ico": ico_metadata,
+               ".gif": gif_metadata, ".webp": webp_metadata, ".svg": svg_metadata}
+SITE_TEXT = (".html", ".htm", ".css", ".js", ".mjs", ".json", ".txt", ".xml", ".webmanifest", "")
+
+
+def site_file_problem(f):
+    """Why a file in site/ may not be published ("" when it may)."""
+    ext, data = f.suffix.lower(), f.read_bytes()
+    if ext in SITE_CHECKS:
+        found = SITE_CHECKS[ext](data, f.name)
+        return f"still carries metadata ({found}); save it again without it" if found else ""
+    if ext not in SITE_TEXT:
+        return (f"trazos does not publish {ext} files: it cannot check what they carry (pictures may be "
+                f"{', '.join(SITE_CHECKS)}; text files {', '.join(x for x in SITE_TEXT if x)} or no extension)")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "not UTF-8 text, as its name says (pictures go in a picture format trazos checks)"
+    return "not text, as its name says (it holds NUL bytes)" if b"\0" in data else ""
 
 
 def jpeg_size(img):
@@ -857,11 +1079,9 @@ def build(root):
     pieces = [p for p in pieces if not p["hidden"]]
     extra = root / "site"
     for f in sorted(extra.rglob("*")) if extra.is_dir() else ():
-        check = {".jpg": has_metadata, ".jpeg": has_metadata, ".png": png_metadata}.get(f.suffix.lower())
-        if f.is_file() and check:
-            found = check(f)
-            if found:
-                fail(f"site/{f.relative_to(extra).as_posix()}: still carries metadata ({found}); save it again without it")
+        found = f.is_file() and site_file_problem(f)
+        if found:
+            fail(f"site/{f.relative_to(extra).as_posix()}: {found}")
 
     if out.exists():
         shutil.rmtree(out)

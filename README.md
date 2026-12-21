@@ -69,6 +69,16 @@ with the story in the artist's own words.
 - **Icon.** Every site gets a page icon (a sheet of paper with one crayon stroke) as
   `favicon.svg`, `favicon.ico` and `apple-touch-icon.png`. Put your own files with those
   names in `site/` to replace it.
+- **What `site/` may hold.** Pictures are checked like the pieces: JPEG and PNG as above, an
+  `.ico` whose PNG images pass the PNG check (plain BMP images are fine), a GIF with only its
+  frames, timing and loop count (no comment, plain-text, XMP or other extension), and a WebP
+  with only its picture, alpha, animation and colour profile (no EXIF or XMP). An SVG may not
+  carry `<metadata>`, comments, a `<title>` or `<desc>` with text (they can name someone),
+  scripts or `on…` handlers, `<foreignObject>`, references outside the file (only `#id` and
+  `data:image/…`, whose picture is checked too), a DOCTYPE, or anything from another
+  namespace (Inkscape and Sodipodi keep file names there): export it as plain SVG. Text files
+  (`.html .css .js .json .txt .xml .webmanifest`, or no extension, like `CNAME`) are published
+  as they are; anything else (a font, a PDF, HEIC) is refused, because the build cannot tell what it carries.
 
 ## Sync from a folder (recommended)
 
@@ -211,8 +221,8 @@ its history even after you delete it. To keep the artwork out of every public hi
   concurrency: { group: pages, cancel-in-progress: true }
   jobs:
     site:
-      uses: jiru-labs/trazos/.github/workflows/site.yml@v0.21.1
-      with: { content: owner/site-contenido, trazos_ref: v0.21.1 }
+      uses: jiru-labs/trazos/.github/workflows/site.yml@v0.21.2
+      with: { content: owner/site-contenido, trazos_ref: v0.21.2 }
       secrets: { content_key: "${{ secrets.CONTENT_KEY }}" }
   ```
 

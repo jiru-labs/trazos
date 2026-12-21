@@ -242,6 +242,167 @@ class PngMetadataTests(Site):
         self.assertEqual((self.pub / "apple-touch-icon.png").read_bytes(), data)
 
 
+def ico(*images, tail=b""):
+    """An .ico holding each image (PNG or BMP bytes) one after the other, as build.icons() writes it."""
+    head = struct.pack("<HHH", 0, 1, len(images))
+    off, entries = 6 + 16 * len(images), b""
+    for img in images:
+        entries += struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(img), off)
+        off += len(img)
+    return head + entries + b"".join(images) + tail
+
+
+def dib(w=2, h=2):
+    """A 32-bit BMP as an .ico holds it: a 40-byte header, the pixels, then the 1-bit mask."""
+    return (struct.pack("<IiiHHIIiiII", 40, w, 2 * h, 1, 32, 0, 0, 0, 0, 0, 0)
+            + bytes(4 * w * h) + bytes((w + 31) // 32 * 4 * h))
+
+
+def gif(*extensions, tail=b""):
+    """A 1x1 GIF89a: the extensions given, then a graphic control block and the image."""
+    return (b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0) + b"\0\0\0\xff\xff\xff"
+            + b"".join(extensions) + b"\x21\xf9\x04\0\0\0\0\0"
+            + b"\x2c" + struct.pack("<HHHHB", 0, 0, 1, 1, 0) + b"\x02\x02\x44\x01\0" + b"\x3b" + tail)
+
+
+GIF_LOOP = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0"
+
+
+def riff(kind, payload):
+    return kind + struct.pack("<I", len(payload)) + payload + b"\0" * (len(payload) & 1)
+
+
+def webp(*chunks, tail=b""):
+    body = b"WEBP" + b"".join(chunks)
+    return b"RIFF" + struct.pack("<I", len(body)) + body + tail
+
+
+SVG = ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+       'viewBox="0 0 8 8">{}<rect id="a" width="8" height="8"/></svg>')
+
+
+class SiteFilesTests(Site):
+    """Files in site/ other than JPEG and PNG: what can carry text or identify someone is refused."""
+
+    def put(self, rel, data):
+        p = self.site / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+
+    def png(self, *extra):
+        data = __import__("build").icon_png(8)
+        for kind, payload in extra:
+            data = png_with(data, kind, payload)
+        return data
+
+    def refused(self, rel, cases):
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.put(rel, data)
+                self.assert_fails(self.build_site(), Path(rel).name)
+                (self.site / rel).unlink()
+
+    def test_ico(self):
+        text = self.png((b"tEXt", b"Author\0Colegio San X"))
+        self.refused("site/favicon.ico", {
+            "PNG image with text": ico(self.png(), text),
+            "BMP image with bytes after it": ico(dib() + b"Colegio San X"),
+            "bytes after the last image": ico(self.png(), tail=b"Colegio San X"),
+            "not an icon": self.png(),
+        })
+
+    def test_gif(self):
+        self.refused("site/img/a.gif", {
+            "comment": gif(b"\x21\xfe\x0dColegio San X\0"),
+            "plain text": gif(b"\x21\x01\x0c" + bytes(12) + b"\x05Hola!\0"),
+            "XMP": gif(b"\x21\xff\x0bXMP DataXMP\x0c<x:xmpmeta/>\0"),
+            "ICC application extension": gif(b"\x21\xff\x0bICCRGBG1012\x04abcd\0"),
+            "loop block carrying more": gif(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\x0dColegio San X\0"),
+            "data after the trailer": gif(tail=b"Colegio San X"),
+        })
+        # The extension is matched in any case.
+        self.put("site/img/B.GIF", gif(b"\x21\xfe\x05Hola!\0"))
+        self.assert_fails(self.build_site(), "B.GIF")
+
+    def test_webp(self):
+        image = riff(b"VP8L", b"\x2f\0\0\0\0")
+        self.refused("site/img/a.webp", {
+            "EXIF": webp(riff(b"VP8X", bytes(10)), image, riff(b"EXIF", b"MM\0*\0\0\0\x08")),
+            "XMP": webp(riff(b"VP8X", bytes(10)), image, riff(b"XMP ", b"<x:xmpmeta>Colegio</x:xmpmeta>")),
+            "unknown chunk": webp(image, riff(b"abcd", b"Colegio San X")),
+            "unknown chunk in a frame": webp(riff(b"VP8X", bytes(10)), riff(b"ANIM", bytes(6)),
+                                             riff(b"ANMF", bytes(16) + image + riff(b"XMP ", b"Colegio"))),
+            "data after the image": webp(image, tail=b"Colegio San X"),
+        })
+
+    def test_svg(self):
+        b64 = lambda data: __import__("base64").b64encode(data).decode()
+        sodi = 'xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"'
+        ink = 'xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"'
+        self.refused("site/favicon.svg", {
+            "metadata": SVG.format('<metadata><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></metadata>'),
+            "comment": SVG.format("<!-- Colegio San X -->"),
+            "comment before the root": "<!-- Colegio San X -->\n" + SVG.format(""),
+            "processing instruction": '<?xml-stylesheet href="https://example.org/a.css"?>\n' + SVG.format(""),
+            "script": SVG.format("<script>alert(1)</script>"),
+            "event handler": SVG.format('<rect width="1" height="1" onload="alert(1)"/>'),
+            "external href": SVG.format('<image width="8" height="8" href="https://example.org/x.png"/>'),
+            "external xlink:href": SVG.format('<use xlink:href="other.svg#a"/>'),
+            "javascript href": SVG.format('<a href="javascript:alert(1)"><use href="#a"/></a>'),
+            "foreignObject": SVG.format('<foreignObject><p xmlns="http://www.w3.org/1999/xhtml">Hola</p></foreignObject>'),
+            "sodipodi element": SVG.format(f'<sodipodi:namedview {sodi} id="v"/>'),
+            "inkscape attribute": SVG.format(f'<g {ink} inkscape:label="Colegio San X"/>'),
+            "sodipodi attribute": SVG.replace("<svg ", f'<svg {sodi} sodipodi:docname="colegio.svg" ').format(""),
+            "title with text": SVG.format("<title>Colegio San X</title>"),
+            "desc with text": SVG.format("<desc>Colegio San X</desc>"),
+            "DOCTYPE and ENTITY": '<!DOCTYPE svg [<!ENTITY a "Colegio">]>\n' + SVG.format("<desc>&a;</desc>"),
+            "external CSS url": SVG.format('<rect width="1" height="1" style="fill:url(https://example.org/p.svg#g)"/>'),
+            "CSS import": SVG.format("<style>@import url(https://example.org/a.css);</style>"),
+            "embedded PNG with text": SVG.format(
+                f'<image width="8" height="8" href="data:image/png;base64,{b64(self.png((b"tEXt", b"Author\0Colegio")))}"/>'),
+            "embedded SVG with a comment": SVG.format(
+                f'<image width="8" height="8" href="data:image/svg+xml;base64,{b64(SVG.format("<!-- Colegio -->").encode())}"/>'),
+            "not XML": "<svg",
+        })
+
+    def test_unknown_and_binary_files_are_refused(self):
+        jpeg = (EXAMPLE / "pieces" / "2021-001.jpg").read_bytes()
+        for rel, data in (("site/font.woff2", b"wOF2\0\x01\0\0"), ("site/doc.pdf", b"%PDF-1.7\n"),
+                          ("site/img/x.HEIC", b"\0\0\0\x18ftypheic"), ("site/blob", b"\0\x01Colegio\xff"),
+                          ("site/notes.txt", jpeg)):
+            with self.subTest(rel):
+                self.put(rel, data)
+                self.assert_fails(self.build_site(), Path(rel).name)
+                (self.site / rel).unlink()
+
+    def test_clean_files_pass(self):
+        build = __import__("build")
+        b64 = lambda data: __import__("base64").b64encode(data).decode()
+        image = riff(b"VP8L", b"\x2f\0\0\0\0")
+        files = {
+            "site/favicon.svg": build.ICON_SVG,
+            "site/img/plain.svg": SVG.format(
+                '<title></title><desc/><use href="#a"/><rect width="1" height="1" fill="url(#a)"/>'
+                f'<image width="8" height="8" xlink:href="data:image/png;base64,{b64(self.png((b"gAMA", struct.pack(">I", 45455))))}"/>'),
+            "site/favicon.ico": ico(self.png(), dib()),
+            "site/img/a.gif": gif(GIF_LOOP),
+            "site/img/still.gif": gif(),
+            "site/img/b.webp": webp(riff(b"VP8X", bytes(10)), riff(b"ICCP", bytes(128)), riff(b"ALPH", b"\0\x01"), image),
+            "site/img/c.webp": webp(riff(b"VP8X", bytes(10)), riff(b"ANIM", bytes(6)), riff(b"ANMF", bytes(16) + image)),
+            "site/CNAME": "art.example.org\n",
+            "site/.well-known/security.txt": "Contact: mailto:x@example.org\n",
+            "site/manifest.webmanifest": '{"name": "Ada"}',
+            "site/hello.html": "<!doctype html><p>Hola</p>",
+        }
+        for rel, data in files.items():
+            self.put(rel, data)
+        r = self.build_site()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for rel, data in files.items():
+            want = data if isinstance(data, bytes) else data.encode("utf-8")
+            self.assertEqual((self.pub / Path(rel).relative_to("site")).read_bytes(), want, rel)
+
+
 class VideoMetadataTests(Site):
     def video(self, data):
         md = self.site / "pieces" / "2021-001.md"

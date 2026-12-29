@@ -114,7 +114,9 @@ python3 build.py path/to/your-archive
 - A file that cannot be read (cut short, an `año:` that is not a year) is skipped with a
   warning; the rest is ingested, and its piece, if it had one, stays as it was.
 - Ids are a short hash of the original, so renaming a file updates the piece in place, and
-  deleting it removes the piece. An empty source folder is refused, never read as "delete all".
+  deleting it removes the piece. Saving an original again under the same name (turned, cropped)
+  updates its piece too, and what the admin decided stays: a piece taken off the site stays off,
+  and a framed one keeps its framed image, with a warning. An empty source folder is refused, never read as "delete all".
 - The birthdate is only used to compute ages; it is never written to the archive.
 - Run it from cron to publish by just dropping a photo into the folder.
 

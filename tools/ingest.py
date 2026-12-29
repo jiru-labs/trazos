@@ -268,7 +268,9 @@ def parse_name(path):
         title = rest[2:].strip()
     else:
         title = ""
-    if re.fullmatch(r"[\d_.:-]*", title):  # "1430", "142817": a camera time, not a title
+    # "1430", "142817", "2026-12-06 17.24": a camera's date or time, not a title. A full date inside
+    # other words ("WhatsApp 2026-12-07") is no title either: exact dates are never published.
+    if re.fullmatch(r"[\d\s_.:-]*", title) or re.search(r"(?<!\d)(?:19|20)\d\d[-_.]?[01]\d[-_.]?[0-3]\d(?!\d)", title):
         title = ""
     return date, (title[:1].upper() + title[1:]) if title else ""
 
@@ -439,11 +441,20 @@ def main():
     # Stable ordering inside a year: by date (or mtime for year-only files), then name. Only the ordinal is published.
     entries.sort(key=sort_key)
     per_year = {}
+    # An original saved again (turned, cropped, exported anew) has another hash under the same name.
+    # It is the same piece: with a new id it would lose what the admin decided, and a piece taken off
+    # the site, or what a frame cut out, would be published.
+    resaved = {v["name"]: h for h, v in state.items() if h not in seen and v.get("name")}
     for h, p, sig, date, title, fields, story, trusted, _ in entries:
         year = int(date[:4])
         per_year[year] = per_year.get(year, 0) + 1
-        prev = state.get(h)
-        pid = prev["id"] if prev else h[:10]
+        old = None if h in state else resaved.get(p.name)
+        prev = state.get(old or h)
+        if prev:
+            pid = prev["id"]
+        else:  # the first ten may be in use: by a piece saved again since, whose first original this is
+            taken = {v["id"] for v in state.values()}
+            pid = next(h[i:i + 10] for i in range(0, 60, 10) if h[i:i + 10] not in taken)
         if fields.get("month"):
             month = month_of(fields["month"])
             if not month:
@@ -459,7 +470,11 @@ def main():
         image_missing = not (pieces / f"{pid}.jpg").exists() or (is_video(p) and not (pieces / f"{pid}.mp4").exists())
         # Framed in the admin (it keeps the original as <id>-master.jpg): the edit wins, as edits/ do.
         framed = (pieces / f"{pid}-master.jpg").exists()
-        if image_missing or (a.reprocess and not framed):
+        if old and framed:
+            print(f"ingest: {p.name}: saved again, but {pid} is framed in the admin; its framed image stays "
+                  "(remove the frame there, then --reprocess, to use the new one)", file=sys.stderr)
+        remake = bool(image_missing or ((a.reprocess or old) and not framed))
+        if remake:
             try:
                 if is_video(p):
                     transcode(p, pieces / f"{pid}.mp4")
@@ -474,8 +489,10 @@ def main():
         if image_missing or not md_path.exists() or md_path.read_text(encoding="utf-8") != md:
             md_path.write_text(md, encoding="utf-8")
             (added if not prev else updated).append(pid)
-        elif a.reprocess:
+        elif a.reprocess or (old and remake):
             updated.append(pid)
+        if old:
+            del state[old]
         state[h] = {"id": pid, "sig": sig, "name": p.name}
 
     removed = []

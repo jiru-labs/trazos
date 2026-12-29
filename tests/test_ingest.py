@@ -212,6 +212,63 @@ class IngestCleanTests(unittest.TestCase):
         self.assertEqual(self.ingest().returncode, 0)
         self.assert_clean()
 
+    def resave(self, name, color):
+        make_photo(self.src / name, color, dt.datetime(2025, 6, 1, 12, 0))
+
+    def test_a_piece_taken_off_stays_off_when_its_original_is_saved_again(self):
+        make_photo(self.src / "2025-05 - casa.jpg", (200, 10, 10), dt.datetime(2025, 5, 1, 12, 0))
+        pid = json.loads(self.ingest().stdout.strip().splitlines()[-1])["added"][0]
+        before = (self.content / "pieces" / f"{pid}.jpg").read_bytes()
+        (self.content / "edits").mkdir()
+        (self.content / "edits" / f"{pid}.json").write_text('{"hidden": "yes"}', encoding="utf-8")
+        self.resave("2025-05 - casa.jpg", (10, 10, 200))
+        res = json.loads(self.ingest().stdout.strip().splitlines()[-1])
+        self.assertEqual(res, {"added": [], "updated": [pid], "removed": []})
+        self.assertEqual([p.stem for p in (self.content / "pieces").glob("*.md")], [pid])
+        self.assertNotEqual((self.content / "pieces" / f"{pid}.jpg").read_bytes(), before, "the new image was not taken")
+        again = json.loads(self.ingest().stdout.strip().splitlines()[-1])
+        self.assertEqual(again, {"added": [], "updated": [], "removed": []})
+
+    def test_a_framed_piece_keeps_its_frame_when_its_original_is_saved_again(self):
+        make_photo(self.src / "2025-05 - casa.jpg", (200, 10, 10), dt.datetime(2025, 5, 1, 12, 0))
+        pid = json.loads(self.ingest().stdout.strip().splitlines()[-1])["added"][0]
+        pieces = self.content / "pieces"
+        (pieces / f"{pid}-master.jpg").write_bytes((pieces / f"{pid}.jpg").read_bytes())
+        framed = (pieces / f"{pid}.jpg").read_bytes()
+        self.resave("2025-05 - casa.jpg", (10, 10, 200))
+        r = self.ingest()
+        self.assertEqual([p.stem for p in pieces.glob("*.md")], [pid])
+        self.assertEqual((pieces / f"{pid}.jpg").read_bytes(), framed, "what the frame cut out was published")
+        self.assertIn("framed", r.stderr)
+
+    def test_the_first_original_back_under_another_name_is_a_second_piece(self):
+        make_photo(self.src / "2025-05 - casa.jpg", (200, 10, 10), dt.datetime(2025, 5, 1, 12, 0))
+        self.ingest()
+        first = (self.src / "2025-05 - casa.jpg").read_bytes()
+        self.resave("2025-05 - casa.jpg", (10, 10, 200))
+        self.ingest()
+        (self.src / "2025-04 - casa vieja.jpg").write_bytes(first)
+        res = json.loads(self.ingest().stdout.strip().splitlines()[-1])
+        self.assertEqual(len(res["added"]), 1)
+        self.assertEqual(len(list((self.content / "pieces").glob("*.md"))), 2)
+
+    def test_a_new_original_under_another_name_is_a_new_piece(self):
+        make_photo(self.src / "2025-05 - casa.jpg", (200, 10, 10), dt.datetime(2025, 5, 1, 12, 0))
+        pid = json.loads(self.ingest().stdout.strip().splitlines()[-1])["added"][0]
+        (self.src / "2025-05 - casa.jpg").unlink()
+        self.resave("2025-06 - mar.jpg", (10, 10, 200))
+        res = json.loads(self.ingest().stdout.strip().splitlines()[-1])
+        self.assertEqual(res["removed"], [pid])
+        self.assertEqual(len(res["added"]), 1)
+
+    def test_a_date_and_time_after_the_dash_is_not_a_title(self):
+        for i, name in enumerate(["2025 Foto - 2026-12-06 17.24.jpg", "2025 Foto - WhatsApp 2026-12-07.jpg"]):
+            make_photo(self.src / name, (200, 10 + i * 90, 10), dt.datetime(2025, 5, 1, 12, i))
+        make_photo(self.src / "2025 Foto - Casa 7.jpg", (1, 2, 200), dt.datetime(2025, 5, 1, 13, 0))
+        self.assertEqual(self.ingest().returncode, 0)
+        titles = sorted(read_meta(p)["title"] for p in (self.content / "pieces").glob("*.md"))
+        self.assertEqual(titles, ['""', '""', '"Casa 7"'])
+
     def test_bad_files_are_skipped(self):
         make_photo(self.src / "2025-05 - bueno.jpg", (10, 200, 10), dt.datetime(2025, 5, 1, 12, 0))
         make_photo(self.src / "2025-05 - roto.jpg", (200, 10, 10), dt.datetime(2025, 5, 2, 12, 0))
